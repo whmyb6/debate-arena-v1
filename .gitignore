@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+build/
+dist/
+*.spec
+
+# 运行产物（日志与会话数据不纳入版本库）
+logs/
+state.json
+secrets.dat
+*.log
+_launcher_*.log
+_render_*.png
+_*.log
+进程报告/
+analysis_*.md
+
+# 系统
+Thumbs.db
+Desktop.ini
+.DS_Store

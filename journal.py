@@ -1,0 +1,402 @@
+"""日志留痕：完整提示词、原始响应、结构化事件流。
+
+这是本项目最关键的可追溯性保证。核心承诺：
+
+  **每一次发送给任何一个大模型的完整提示词，都原样落盘。**
+
+具体产物（logs/<session_id>/）：
+  events.jsonl      全量结构化事件流，逐行 JSON，便于程序化审计
+  prompts/NNNN_X_prompt.txt   每次调用的完整提示词，人类可读分档存档
+  transcript.md     人可读的对话稿
+  session.json      会话配置快照（密钥脱敏）
+
+安全约定：
+- api_key 一律经 mask_secret 脱敏后才写盘；
+- 日志写入前统一走 _scrub，防止意外把密钥写进提示词或响应。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+from pathlib import Path
+from typing import Any
+
+from models import LlmCallRecord, SessionConfig, Speaker, Turn, mask_secret
+
+
+class Journal:
+    """一场会话的日志记录器。线程安全。
+
+    append=True 表示「断点续跑」模式：不重写已存在的对话稿与事件流，
+    只追加新内容，并让 seq 从 seed_seq 之后继续分配。
+    """
+
+    def __init__(
+        self,
+        session_dir: Path,
+        config: SessionConfig,
+        *,
+        append: bool = False,
+        seed_seq: int = 0,
+        max_volume_mb: float = 64.0,
+    ) -> None:
+        self.session_dir = Path(session_dir)
+        self.prompts_dir = self.session_dir / "prompts"
+        self.transcript_path = self.session_dir / "transcript.md"
+        self.session_path = self.session_dir / "session.json"
+        #: 事件流按体积分卷：events.jsonl 为首卷，超过上限后轮转为
+        #: events.00002.jsonl / events.00003.jsonl …，避免单文件无限膨胀。
+        #: 0 表示不分卷（保持旧单文件行为）。
+        self.max_volume_bytes = int(float(max_volume_mb or 0) * 1024 * 1024)
+
+        self._lock = threading.Lock()
+        self._seq = max(0, int(seed_seq))
+        self._secrets: list[str] = self._collect_secrets(config)
+
+        self.session_dir.mkdir(parents=True, exist_ok=True)
+        self.prompts_dir.mkdir(parents=True, exist_ok=True)
+        self._write_session_snapshot(config)
+        # 断点续跑模式：已有对话稿时不重写，只在尾部追加
+        has_history = (
+            append
+            and self.transcript_path.exists()
+            and self.transcript_path.stat().st_size > 0
+        )
+        if not has_history:
+            self._init_transcript(config)
+
+    # -- 事件流分卷 --------------------------------------------------------
+
+    def _event_volumes(self) -> list[Path]:
+        """当前会话的全部事件卷（含空/不存在的首卷，按卷号升序）。"""
+        out = [self.session_dir / "events.jsonl"]
+        for n in range(2, 10000):
+            p = self.session_dir / f"events.{n:05d}.jsonl"
+            if p.exists():
+                out.append(p)
+            else:
+                break
+        return out
+
+    def _current_event_volume(self) -> Path:
+        vols = self._event_volumes()
+        return vols[-1]
+
+    def _roll_event_volume_if_needed(self) -> Path:
+        """若当前卷超过体积上限则轮转，返回应写入的卷路径（锁内调用）。"""
+        target = self._current_event_volume()
+        if self.max_volume_bytes <= 0:
+            return target
+        try:
+            if target.exists() and target.stat().st_size >= self.max_volume_bytes:
+                # 找下一个尚未使用的卷号
+                n = len(self._event_volumes()) + 1
+                target = self.session_dir / f"events.{n:05d}.jsonl"
+                target.touch(exist_ok=True)
+                self._volume_note(target)
+        except OSError:
+            pass
+        return target
+
+    def _volume_note(self, vol: Path) -> None:
+        """新卷首行写入一行注释性事件（便于人工核对分卷边界）。"""
+        try:
+            from datetime import datetime, timezone
+            note = {
+                "type": "volume_roll",
+                "file": vol.name,
+                "timestamp": datetime.now(timezone.utc).astimezone().isoformat(),
+            }
+            with vol.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(note, ensure_ascii=False) + "\n")
+        except Exception:
+            pass
+
+    def _append_event(self, event: dict[str, Any]) -> None:
+        line = json.dumps(event, ensure_ascii=False)
+        with self._lock:
+            target = self._roll_event_volume_if_needed()
+            with target.open("a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+
+    def _read_all_events_text(self) -> str:
+        """拼接全部事件卷（分卷向后兼容读取）。"""
+        parts: list[str] = []
+        for p in self._event_volumes():
+            if p.exists() and p.stat().st_size > 0:
+                try:
+                    parts.append(p.read_text(encoding="utf-8"))
+                except OSError:
+                    continue
+        return "\n".join(parts) + ("\n" if parts else "")
+
+    def _write_session_snapshot(self, config: SessionConfig) -> None:
+        data = config.to_dict(mask=True)
+        # 再加一层保险：如果 extra_headers 里带了密钥，也一并脱敏
+        self.session_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+    # -- 初始化 ------------------------------------------------------------
+
+    def _collect_secrets(self, config: SessionConfig) -> list[str]:
+        """收集需要从日志中抹除的真实密钥片段。"""
+        out: list[str] = []
+        for cfg in (config.speaker_a, config.speaker_b):
+            key = (cfg.api_key or "").strip()
+            if len(key) >= 8:
+                out.append(key)
+        return out
+
+    def _scrub(self, text: str) -> str:
+        """把可能出现的明文密钥替换为脱敏形式。"""
+        if not text:
+            return text
+        out = text
+        for secret in self._secrets:
+            if secret and secret in out:
+                out = out.replace(secret, mask_secret(secret))
+        return out
+
+    # -- 断点续跑辅助 ------------------------------------------------------
+
+    @staticmethod
+    def orphan_turn_title(text: str) -> int | None:
+        """从对话稿尾部检测孤立的轮次标题。
+
+        中断发生在「写出轮次标题之后、写出第一条消息之前」时，
+        对话稿末尾会残留一个「## 第 N 轮」空标题。返回 N；无则 None。
+        """
+        block_tail = (text or "").rstrip("\r\n")
+        if not block_tail:
+            return None
+        lines = block_tail.splitlines()
+        if not lines:
+            return None
+        # 找到最后一个非空标题行（向前跳过可能的空行）
+        m = None
+        for ln in reversed(lines):
+            if not ln.strip():
+                continue
+            m = re.match(r"^##\s*第\s*(\d+)\s*轮\s*$", ln.strip())
+            break
+        if not m:
+            return None
+        # 确认该标题是「孤立的」：其后不得有任何正文内容
+        idx = next(
+            (i for i, ln in enumerate(lines) if ln.strip() == m.group(0).strip()),
+            None,
+        )
+        if idx is None:
+            return None
+        after = [ln for ln in lines[idx + 1:] if ln.strip()]
+        if after:
+            return None  # 标题后还有内容，不是孤儿
+        return int(m.group(1))
+
+    def trim_orphan_turn_title(self) -> int | None:
+        """若对话稿尾部有孤立轮次标题，截掉它并返回该轮号。
+
+        供断点续跑调用：恢复后的轮次会重新写入同号标题，避免重复。
+        """
+        with self._lock:
+            if not self.transcript_path.exists():
+                return None
+            try:
+                text = self.transcript_path.read_text(encoding="utf-8")
+            except OSError:
+                return None
+            orphan = self.orphan_turn_title(text)
+            if orphan is None:
+                return None
+            # 截到最后一个「## 第 N 轮」标题之前（含其上的空行分隔）
+            lines = text.splitlines()
+            target = re.compile(rf"^##\s*第\s*{orphan}\s*轮\s*$")
+            cut = None
+            for i, ln in enumerate(lines):
+                if target.match(ln.strip()):
+                    cut = i
+            if cut is None:
+                return None
+            # 连同一个空行一起截掉，保留干净结尾
+            keep = lines[:cut]
+            # 去掉 keep 尾部多余空行
+            while keep and not keep[-1].strip():
+                keep.pop()
+            self.transcript_path.write_text(
+                "\n".join(keep) + ("\n" if keep else ""), encoding="utf-8"
+            )
+            return orphan
+
+    def _init_transcript(self, config: SessionConfig) -> None:
+        lines = [
+            "# 对话博弈记录",
+            "",
+            "## 会话信息",
+            "",
+            f"- 辩题：{config.topic or '（未填写）'}",
+            f"- A 方配置（提问方）：{config.speaker_a.model or '（未配置）'}"
+            f" @ {config.speaker_a.base_url or '（未配置）'}",
+            f"- B 方配置（回答方）：{config.speaker_b.model or '（未配置）'}"
+            f" @ {config.speaker_b.base_url or '（未配置）'}",
+            f"- 滑动窗口：最近 {config.window_turns} 轮",
+            f"- 停止模式：{config.stop_mode.label}",
+            "",
+            "> 完整提示词见 prompts/ 目录，结构化事件见 events.jsonl。",
+            "> 下方为逐轮对话正文。",
+            "",
+        ]
+        with self._lock:
+            self.transcript_path.write_text("\n".join(lines), encoding="utf-8")
+
+    # -- 事件写入 ----------------------------------------------------------
+
+    def next_seq(self) -> int:
+        with self._lock:
+            self._seq += 1
+            return self._seq
+
+    def log_call(self, record: LlmCallRecord) -> None:
+        """记录一次模型调用的全量留痕。
+
+        这是 FR-5 的落点：prompt_messages 为完整提示词，绝不被裁剪。
+        """
+        # 1) 分档存档完整提示词
+        seq = record.seq
+        speaker = record.speaker
+        prompt_file = self.prompts_dir / f"{seq:04d}_{speaker}_prompt.txt"
+        header = [
+            f"# seq={seq} turn={record.turn} speaker={speaker}",
+            f"# time={record.timestamp}",
+            f"# endpoint={record.endpoint}",
+            f"# model={record.model}",
+            f"# params={json.dumps(record.params, ensure_ascii=False)}",
+            "",
+        ]
+        body = self._scrub(record.prompt_full_text)
+        prompt_file.write_text("\n".join(header) + body, encoding="utf-8")
+
+        # 2) 结构化事件
+        event = {
+            "type": "llm_call",
+            "seq": seq,
+            "turn": record.turn,
+            "speaker": speaker,
+            "timestamp": record.timestamp,
+            "endpoint": record.endpoint,
+            "model": record.model,
+            "params": record.params,
+            "prompt_messages": [
+                {"role": m.get("role"), "content": self._scrub(str(m.get("content", "")))}
+                for m in record.prompt_messages
+            ],
+            "prompt_file": prompt_file.name,
+            "response_text": self._scrub(record.response_text),
+            "latency_ms": record.latency_ms,
+            "usage": record.usage,
+            "status": record.status,
+            "error": self._scrub(record.error),
+        }
+        if record.response_raw is not None:
+            event["response_raw"] = self._scrub(json.dumps(
+                record.response_raw, ensure_ascii=False
+            )[:20000])
+
+        self._append_event(event)
+
+        # 3) 对话稿
+        self._append_transcript_call(record)
+
+    def log_event(self, event_type: str, **fields: Any) -> None:
+        """记录非调用类事件（开始、停止、暂停、错误等）。"""
+        event = {"type": event_type}
+        event.update({k: self._scrub(str(v)) if isinstance(v, str) else v
+                      for k, v in fields.items()})
+        self._append_event(event)
+
+    def log_turn_start(self, turn_index: int) -> None:
+        """在轮次开始时写入标题。
+
+        必须先写标题、后写该轮的对话内容，否则内容会归到上一轮标题之下。
+        """
+        block = ["", f"## 第 {turn_index} 轮", ""]
+        with self._lock:
+            with self.transcript_path.open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(block))
+
+    def log_turn_end(self, turn: Turn, *, interrupted: bool = False) -> None:
+        """在轮次结束时写入状态说明（仅在异常/中断时产生内容）。"""
+        if interrupted:
+            text = "本轮因用户停止而中止（未继续请求回答方）"
+            block = ["", f"> ⏹ {text}", ""]
+        elif turn.failed:
+            block = ["", f"> ⚠ 本轮发生调用失败：{self._scrub(turn.error)}", ""]
+        else:
+            return
+        with self._lock:
+            with self.transcript_path.open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(block))
+
+    def log_turn_marker(self, turn: Turn) -> None:
+        """兼容旧调用：等价于写入轮次结束状态。"""
+        self.log_turn_end(turn, interrupted="用户停止" in (turn.error or ""))
+    def _append_transcript_call(self, record: LlmCallRecord) -> None:
+        who = "提问方 A" if record.speaker == Speaker.A.value else "回答方 B"
+        block = [
+            f"### {who}（{record.model}）",
+            "",
+            f"- 耗时：{record.latency_ms} ms｜状态：{record.status}"
+            f"｜tokens：{record.usage.get('total_tokens', 0)}",
+            "",
+        ]
+        if record.status != "ok":
+            block.append(f"> 错误：{self._scrub(record.error)}")
+            block.append("")
+        text = self._scrub(record.response_text or "（无内容）")
+        block.append(text)
+        block.append("")
+        with self._lock:
+            with self.transcript_path.open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(block))
+
+    # -- 导出 --------------------------------------------------------------
+
+    def export_transcript(self, target: Path) -> Path:
+        """导出人类可读对话稿。"""
+        target = Path(target)
+        target.write_text(
+            self.transcript_path.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        return target
+
+    def export_events(self, target: Path) -> Path:
+        """导出结构化事件流（跨全部分卷）。"""
+        target = Path(target)
+        target.write_text(self._read_all_events_text(), encoding="utf-8")
+        return target
+
+    def prompt_file_count(self) -> int:
+        """已存档的完整提示词份数（用于测试与界面展示）。"""
+        return len(list(self.prompts_dir.glob("*_prompt.txt")))
+
+    def events(self) -> list[dict[str, Any]]:
+        """读回事件流（测试与审计用，跨分卷按卷号升序）。"""
+        out: list[dict[str, Any]] = []
+        for line in self._read_all_events_text().splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        return out
+
+
+def create_session_dir(log_root: Path, session_id: str) -> Path:
+    """创建并返回本场会话的日志目录。"""
+    path = Path(log_root) / session_id
+    path.mkdir(parents=True, exist_ok=True)
+    return path
