@@ -3,7 +3,9 @@ __pycache__/
 *.py[cod]
 .venv/
 build/
+build_v*/
 dist/
+dist_v*/
 *.spec
 
 # 运行产物（日志与会话数据不纳入版本库）
