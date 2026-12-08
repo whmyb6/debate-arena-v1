@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -478,10 +479,6 @@ class MainWindow(QMainWindow):
         self.max_retries.setRange(0, 10)
         gf.addRow("失败重试次数", self.max_retries)
 
-        self.stall_threshold = QSpinBox()
-        self.stall_threshold.setRange(2, 999)
-        gf.addRow("连续失败自动暂停", self.stall_threshold)
-
         self.chk_raw = QCheckBox("日志保存原始响应全文")
         self.chk_raw.setChecked(True)
         gf.addRow("", self.chk_raw)
@@ -592,7 +589,6 @@ class MainWindow(QMainWindow):
         idx = self.stop_mode.findData(cfg.stop_mode.value)
         self.stop_mode.setCurrentIndex(max(0, idx))
         self.max_retries.setValue(cfg.max_retries)
-        self.stall_threshold.setValue(cfg.stall_pause_threshold)
         self.chk_raw.setChecked(cfg.log_raw_response)
         self.lbl_topic_show.setText(f"辩题：{cfg.topic or '（未设置）'}")
 
@@ -608,7 +604,6 @@ class MainWindow(QMainWindow):
         cfg.summary_interval = self.summary_interval.value()
         cfg.stop_mode = StopMode(self.stop_mode.currentData())
         cfg.max_retries = self.max_retries.value()
-        cfg.stall_pause_threshold = self.stall_threshold.value()
         cfg.log_raw_response = self.chk_raw.isChecked()
         return cfg
 
@@ -989,12 +984,13 @@ class MainWindow(QMainWindow):
             name, color, bg = "提问方 A", "#2f6fd0", "#eef3fb"
         else:
             name, color, bg = "回答方 B", "#1a7f37", "#eef9f0"
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         body = self._esc(text).replace("\n", "<br>")
         self._append_html(
             f'<div style="margin:10px 0;">'
             f'<div style="color:{color}; font-weight:600; margin-bottom:3px;">'
             f'{name}　<span style="color:#9aa0a6; font-weight:400; font-size:12px;">'
-            f'第 {turn} 轮</span></div>'
+            f'第 {turn} 轮 · {now}</span></div>'
             f'<div style="background:{bg}; border-radius:8px; padding:9px 12px; '
             f'line-height:1.65;">{body}</div></div>'
         )

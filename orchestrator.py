@@ -4,7 +4,6 @@
 - FR-3 永不自行停止：循环体不设轮次上限，仅在停止信号或不可恢复错误时退出；
 - FR-4 停止及时：threading.Event 双重检查 + 可中断等待；
 - FR-12 失败不中断：单次失败按退避重试，仍失败则记为该轮失败并继续；
-- 空转保护：连续失败达阈值自动暂停（非长度限制，避免静默烧配额）。
 
 断点续跑（resume_from）：
   把旧会话 events.jsonl 的轮次/seq/用量读回内存，写入**原会话目录**
@@ -428,23 +427,9 @@ class Orchestrator:
 
                 turn_index += 1
                 self._run_one_turn(turn_index)
-
-                # 空转保护：连续失败过多则暂停并明确告知，而非静默狂试
-                threshold = max(2, int(self.config.stall_pause_threshold or 5))
-                if self._consecutive_failures >= threshold:
-                    self.journal.log_event(
-                        "auto_paused", consecutive_failures=self._consecutive_failures
-                    )
-                    self._emit("log", {
-                        "message": (
-                            f"连续失败 {self._consecutive_failures} 轮，已自动暂停。"
-                            "请检查模型配置或网络后手动继续。"
-                        ),
-                        "level": "warning",
-                    })
-                    self._pause_event.set()
-                    self.stats.mark_paused()
-                    self._set_state(RunState.PAUSED)
+                # 空转保护已按用户要求移除（v1.3.0）：
+                # 连续失败不再自动暂停，仅保留统计计数供界面展示，
+                # 由用户手动决定暂停/停止。
         except Exception as exc:  # 编排层兜底，保证线程干净退出
             self.journal.log_event("fatal_error", error=str(exc))
             self._emit("log", {"message": f"发生致命错误：{exc}", "level": "error"})

@@ -163,8 +163,6 @@ class SessionConfig:
     stop_mode: StopMode = StopMode.GRACEFUL
     #: 单次调用失败的最大重试次数
     max_retries: int = 3
-    #: 连续失败多少轮后自动暂停（空转保护，非长度限制）
-    stall_pause_threshold: int = 5
     #: 是否保存原始响应全文到日志
     log_raw_response: bool = True
 
@@ -179,7 +177,6 @@ class SessionConfig:
             "summary_interval": self.summary_interval,
             "stop_mode": self.stop_mode.value,
             "max_retries": self.max_retries,
-            "stall_pause_threshold": self.stall_pause_threshold,
             "log_raw_response": self.log_raw_response,
         }
 
@@ -202,9 +199,6 @@ class SessionConfig:
         except ValueError:
             pass
         cfg.max_retries = int(data.get("max_retries", cfg.max_retries))
-        cfg.stall_pause_threshold = int(
-            data.get("stall_pause_threshold", cfg.stall_pause_threshold)
-        )
         cfg.log_raw_response = bool(data.get("log_raw_response", True))
         return cfg
 

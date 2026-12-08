@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import tempfile
 import time
@@ -203,6 +204,8 @@ def main() -> int:
         check("对话区出现回答方", "回答方 B" in transcript_text)
         check("对话区显示轮次", "第 1 轮" in transcript_text,
               transcript_text[:200])
+        check("对话区消息带日期时间戳", re.search(r"第 1 轮 · \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", transcript_text) is not None,
+              transcript_text[:300])
         check("对话区显示辩题", "测试辩题" in win.lbl_topic_show.text(),
               win.lbl_topic_show.text())
 

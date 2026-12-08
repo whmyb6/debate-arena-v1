@@ -30,6 +30,5 @@
   "summary_interval": 20,
   "stop_mode": "graceful",
   "max_retries": 0,
-  "stall_pause_threshold": 2,
   "log_raw_response": true
 }

@@ -344,10 +344,13 @@ class Journal:
         self.log_turn_end(turn, interrupted="用户停止" in (turn.error or ""))
     def _append_transcript_call(self, record: LlmCallRecord) -> None:
         who = "提问方 A" if record.speaker == Speaker.A.value else "回答方 B"
+        # 时间显示：优先用调用记录的真实时间（无时区尾缀的紧凑格式）
+        ts = (record.timestamp or "")[:19].replace("T", " ")
         block = [
             f"### {who}（{record.model}）",
             "",
-            f"- 耗时：{record.latency_ms} ms｜状态：{record.status}"
+            f"- 时间：{ts or '（未知）'}｜耗时：{record.latency_ms} ms"
+            f"｜状态：{record.status}"
             f"｜tokens：{record.usage.get('total_tokens', 0)}",
             "",
         ]
