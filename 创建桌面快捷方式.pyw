@@ -7,7 +7,7 @@ from tkinter import messagebox
 
 
 def main():
-    exe = r"D:\workbuddy开发项目\大模型博弈系统\dist\大模型博弈系统\大模型博弈系统.exe"
+    exe = r"D:\workbuddy开发项目\大模型博弈系统\dist_v130\大模型博弈系统\大模型博弈系统.exe"
     if not os.path.exists(exe):
         return False, f"未找到 exe：\n{exe}"
     try:
