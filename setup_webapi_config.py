@@ -62,7 +62,6 @@ def main() -> int:
     cfg.window_turns = 10
     cfg.stop_mode = StopMode.GRACEFUL
     cfg.max_retries = 3
-    cfg.stall_pause_threshold = 5
     cfg.log_raw_response = True
 
     ok = save_config(cfg)

@@ -670,7 +670,7 @@ def test_orchestrator_failure_continues() -> None:
     with MockServer() as srv, tempfile.TemporaryDirectory() as tmp:
         # 前 2 次调用失败，之后恢复
         srv.state.failures = ["500", "500"]
-        cfg = _make_config(srv, max_retries=0, stall_pause_threshold=99)
+        cfg = _make_config(srv, max_retries=0)
         orch = Orchestrator(cfg, log_root=Path(tmp))
         orch.run_synchronously(max_turns=3)
 
@@ -685,13 +685,13 @@ def test_orchestrator_failure_continues() -> None:
               all(e.get("prompt_messages") for e in err))
 
 
-def test_stall_protection() -> None:
-    print("\n[10] 编排：空转保护（连续失败自动暂停）")
+def test_no_stall_autopause() -> None:
+    print("\n[10] 编排：连续失败不再自动暂停（v1.3.0 移除空转保护）")
     from orchestrator import Orchestrator
 
     with MockServer() as srv, tempfile.TemporaryDirectory() as tmp:
-        srv.state.failures = ["500"] * 20
-        cfg = _make_config(srv, max_retries=0, stall_pause_threshold=2)
+        srv.state.failures = ["500"] * 1000  # 测试窗口内持续失败（不会耗尽）
+        cfg = _make_config(srv, max_retries=0)
         logs: list[str] = []
         orch = Orchestrator(
             cfg, on_event=lambda t, p: logs.append(p.get("message", ""))
@@ -700,9 +700,12 @@ def test_stall_protection() -> None:
         )
         orch.start()
         time.sleep(3.0)
-        check("连续失败后自动暂停", orch.state is RunState.PAUSED,
-              orch.state.value)
-        check("有自动暂停的提示", any("自动暂停" in m for m in logs), str(logs[-3:]))
+        check("连续失败后仍保持运行（不再自动暂停）",
+              orch.state is RunState.RUNNING, orch.state.value)
+        check("连续失败轮数被持续统计", orch._consecutive_failures >= 2,
+              str(orch._consecutive_failures))
+        check("无自动暂停提示", not any("已自动暂停" in m for m in logs),
+              str(logs[-3:]))
         orch.stop(immediate=True)
         orch.join(timeout=5)
 
@@ -869,7 +872,7 @@ def main() -> int:
     test_orchestrator_stop()
     test_orchestrator_immediate_stop()
     test_orchestrator_failure_continues()
-    test_stall_protection()
+    test_no_stall_autopause()
     test_interrupted_wording()
     test_reasoning_truncation()
     test_connection_test_robustness()
