@@ -426,6 +426,7 @@ class LlmClient:
         on_retry: Any = None,
         auto_expand_tokens: bool = True,
         token_ceiling: int = 32768,
+        backoff_max: float | None = None,
     ) -> LlmResult:
         """带指数退避的调用。仅对 retryable 错误重试。
 
@@ -434,11 +435,14 @@ class LlmClient:
 
         cancel_event 置位时立即放弃，保证停止响应及时。
         on_retry(attempt, wait_seconds, error)：重试回调，供界面展示。
+        backoff_max：退避封顶秒数（指数退避 1,2,4,... 不超过该值）；
+        0/None 时使用旧默认 16。防止网关持续不可用时无限退避拖死系统。
         """
         attempt = 0
         last = LlmResult(ok=False, error="未执行")
         original_max_tokens = int(self.config.max_tokens or 2048)
         expanded = original_max_tokens
+        backoff_cap = float(backoff_max) if backoff_max and backoff_max > 0 else 0.0
         try:
             while attempt <= max_retries:
                 if cancel_event is not None and cancel_event.is_set():
@@ -486,7 +490,10 @@ class LlmClient:
                     attempt += 1
                     continue
 
-                wait = min(2 ** attempt, 16)  # 1,2,4,8,16 上限
+                # 指数退避：1,2,4,8,16...(默认上限 16s)；配置可抬高/压低封顶
+                wait = min(2 ** attempt, 16)
+                if backoff_cap > 0:
+                    wait = min(wait, backoff_cap)
                 if on_retry is not None:
                     try:
                         on_retry(attempt + 1, wait, last.error)

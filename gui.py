@@ -319,6 +319,9 @@ class MainWindow(QMainWindow):
         #: 加载配置到控件的过程中置 True：抑制 setValue 触发的
         #: valueChanged → _autosave_config 误写盘（加载≠用户修改）。
         self._loading_config = False
+        #: UI 对话区最大驻留区块数：防止超长会话下 QTextBrowser 无限膨胀
+        #: 拖垮内存/渲染（配合 _append_html 的裁剪策略，0 = 不限）。
+        self._max_view_blocks = 2000
 
         self.bridge = QtBridge()
         self.bridge.event.connect(self._on_event, Qt.ConnectionType.QueuedConnection)
@@ -501,6 +504,11 @@ class MainWindow(QMainWindow):
         r3 = QHBoxLayout()
         self.btn_open_logs = QPushButton("打开日志目录")
         r3.addWidget(self.btn_open_logs)
+        self.btn_load_full = QPushButton("加载全文")
+        self.btn_load_full.setToolTip(
+            "把超长历史对话完整载入预览区（后台异步，避免卡界面）"
+        )
+        r3.addWidget(self.btn_load_full)
         ov.addLayout(r3)
         pv.addWidget(ops)
         pv.addStretch(1)
@@ -550,6 +558,7 @@ class MainWindow(QMainWindow):
         self.btn_load.clicked.connect(self._on_load_config)
         self.btn_copy.clicked.connect(self._on_copy_a_to_b)
         self.btn_open_logs.clicked.connect(self._on_open_logs)
+        self.btn_load_full.clicked.connect(self._on_load_full_transcript)
         self.btn_export.clicked.connect(self._on_export)
         self.btn_clear.clicked.connect(self._on_clear)
         self.panel_a.btn_test.clicked.connect(lambda: self._on_test(Speaker.A))
@@ -674,23 +683,89 @@ class MainWindow(QMainWindow):
             pass
 
     def _load_history_into_view(self, session_dir: str) -> None:
-        """把旧会话的 transcript 全文载入右侧展示区（只读预览）。"""
+        """把旧会话的 transcript 载入右侧展示区（只读预览）。
+
+        超长会话（数万轮、数百 MB）下**绝不整体读入**（会卡死 UI）：
+        默认只读尾部最近片段；若用户需要看全文，点「加载全文」按钮
+        后台线程异步读取，读完经事件桥回主线程一次性渲染。
+        """
+        self._history_session_dir = session_dir
         try:
             tp = Path(session_dir) / "transcript.md"
-            if tp.exists():
+            if not tp.exists():
+                return
+            size = tp.stat().st_size
+            self._history_size = size
+            if size > 80000:
+                with tp.open("r", encoding="utf-8") as fh:
+                    fh.seek(max(0, size - 80000))
+                    tail = fh.read()
+                text = (
+                    f"> ⏪ 历史较长（{size:,} 字符），已自动预览最近片段。\n"
+                    "点击上方「加载全文」可查看完整记录（后台加载）。\n\n…\n\n"
+                    + tail
+                )
+                self.transcript.setMarkdown(text)
+                self.transcript.moveCursor(QTextCursor.MoveOperation.End)
+                self.lbl_topic_show.setText(f"辩题:{self.config.topic}")
+            else:
                 text = tp.read_text(encoding="utf-8")
-                size = len(text)
-                # 展示最近 8 万字符，旧的折叠提示
-                if size > 80000:
-                    text = (
-                        f"> ⏪ 历史较长（{size:,} 字符），仅预览最近片段。"
-                        "完整历史在日志文件中。\n\n…\n\n" + text[-80000:]
-                    )
                 self.transcript.setMarkdown(text)
                 self.transcript.moveCursor(QTextCursor.MoveOperation.End)
                 self.lbl_topic_show.setText(f"辩题:{self.config.topic}")
         except Exception:
             pass
+
+    def _on_load_full_transcript(self) -> None:
+        """「加载全文」按钮：后台线程读取完整 transcript，异步渲染。
+
+        超长 transcript（数百 MB）不能直接在 UI 线程 read_text——
+        阻塞会卡死界面。方案：后台线程读取，经 QtBridge 信号回主线程渲染。
+        """
+        sdir = getattr(self, "_history_session_dir", None)
+        if not sdir:
+            return
+        self.btn_export.setEnabled(False)
+        self.status.showMessage("正在加载完整历史（后台读取，可能较慢）…")
+        self._append_system("正在后台加载完整历史…")
+
+        def _load() -> dict:
+            try:
+                tp = Path(sdir) / "transcript.md"
+                text = tp.read_text(encoding="utf-8") if tp.exists() else ""
+                return {"ok": True, "text": text}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+
+        import threading as _th
+
+        box: dict[str, object] = {}
+
+        def _worker() -> None:
+            box.update(_load())
+
+        _th.Thread(target=_worker, daemon=True).start()
+
+        # 简单可靠的轮询：200ms 查一次结果，完成后渲染并停止
+        def _poll() -> None:
+            if not box:
+                return
+            self.btn_export.setEnabled(True)
+            timer.stop()
+            if box.get("ok"):
+                self.transcript.setMarkdown(str(box.get("text") or ""))
+                self.transcript.moveCursor(QTextCursor.MoveOperation.End)
+                size = getattr(self, "_history_size", 0)
+                self.status.showMessage(f"已加载完整历史（{size:,} 字符）。")
+                self._append_system("完整历史已加载。")
+            else:
+                self.status.showMessage("加载完整历史失败。")
+                self._append_system(f"加载完整历史失败：{box.get('error')}")
+
+        timer = QTimer(self)
+        timer.setInterval(200)
+        timer.timeout.connect(_poll)
+        timer.start()
 
     def _validate(self, cfg: SessionConfig) -> str:
         """返回错误信息；空字符串表示通过。"""
@@ -997,6 +1072,13 @@ class MainWindow(QMainWindow):
 
     def _append_html(self, html: str) -> None:
         self.transcript.append(html)
+        # QTextDocument.setMaximumBlockCount 自动裁剪最旧区块，
+        # 防止超长会话下 QTextBrowser 无限膨胀（内存/渲染卡死隐患）。
+        max_block = getattr(self, "_max_view_blocks", 2000)
+        if max_block > 0:
+            doc = self.transcript.document()
+            if doc is not None and doc.blockCount() > max_block:
+                doc.setMaximumBlockCount(max_block)
         if self.chk_autoscroll.isChecked():
             self.transcript.moveCursor(QTextCursor.MoveOperation.End)
 
@@ -1029,6 +1111,20 @@ class MainWindow(QMainWindow):
             self._set_running_state(state)
         elif event_type == "stats":
             self._apply_stats(payload)
+        elif event_type == "gateway_status":
+            # 网关健康探活提示（不自动暂停，只提示）
+            ok = bool(payload.get("ok"))
+            fails = int(payload.get("consecutive_failures", 0) or 0)
+            if not ok and fails >= 3:
+                self.status.showMessage(
+                    f"⚠ 网关连续 {fails} 次连接失败，请检查 MobileWork/网关是否正常。"
+                    "（系统仍会继续重试，可手动暂停）"
+                )
+                self._append_system(
+                    f"⚠ 网关连续 {fails} 次连接失败，请检查网关（8788）是否正常。"
+                )
+            elif ok:
+                self.status.showMessage("对话进行中…")
         elif event_type == "finished":
             self._append_system(
                 f"会话结束。共完成 {payload.get('turns', 0)} 轮。"
@@ -1271,6 +1367,17 @@ def run_app(argv: list[str] | None = None) -> int:
     if resume_dir:
         win.auto_start_resume(resume_dir)
     win.show()
+
+    # 系统关机/注销优雅退出钩子（Windows）：收到关机通知时限时落盘退出
+    try:
+        from shutdown_hook import install_shutdown_hook
+
+        win._shutdown_filter = install_shutdown_hook(
+            win, lambda: win.orchestrator
+        )
+    except Exception:
+        pass
+
     return app.exec()
 
 

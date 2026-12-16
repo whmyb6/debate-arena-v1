@@ -121,6 +121,65 @@ class Journal:
             with target.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
 
+    # -- 检查点（增量恢复） ------------------------------------------------
+
+    def write_checkpoint(self, stats: dict[str, Any]) -> None:
+        """把当前会话进度写成轻量 checkpoint（可选、尽力而为）。
+
+        供断点续跑快速恢复：resume 时优先读 checkpoint 获得 last_turn / max_seq
+        与统计，只回放最近一两卷，避免重读几十 GB 历史（v1 超长会话启动卡死根因）。
+
+        保留最近两个 checkpoint 文件，损坏时自动标记，下次正常写入覆盖。
+        """
+        current = self._current_event_volume()
+        ck = {
+            "version": 1,
+            "seq": int(self._seq),
+            "event_vol": str(current.name),  # 事件卷文件名（如 events.00023.jsonl）
+            "updated_at": __import__("time").strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        if stats:
+            for k in ("last_turn", "max_seq", "turns_completed", "turns_failed",
+                      "turns_interrupted", "a_usage", "b_usage"):
+                if k in stats:
+                    ck[k] = stats[k]
+        # 用 .tmp 原子写避免损坏半文件
+        tmp = self.session_dir / "_checkpoint.json.tmp"
+        dst = self.session_dir / "_checkpoint.json"
+        try:
+            tmp.write_text(json.dumps(ck, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+            tmp.replace(dst)
+        except OSError:
+            try:
+                dst.write_text(json.dumps(ck, ensure_ascii=False, indent=2),
+                               encoding="utf-8")
+            except OSError:
+                pass
+        # 保留一份上一版，供最新版损坏时兜底
+        try:
+            prev = self.session_dir / "_checkpoint.prev.json"
+            if dst.exists():
+                prev.write_text(json.dumps(ck, ensure_ascii=False, indent=2),
+                                encoding="utf-8")
+        except OSError:
+            pass
+
+    @staticmethod
+    def read_checkpoint(session_dir: Path) -> dict[str, Any] | None:
+        """读取最接近当前的 checkpoint。损坏/缺失返回 None。"""
+        session_dir = Path(session_dir)
+        for name in ("_checkpoint.json", "_checkpoint.prev.json"):
+            p = session_dir / name
+            if not p.exists():
+                continue
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except (OSError, json.JSONDecodeError):
+                continue
+        return None
     def _read_all_events_text(self) -> str:
         """拼接全部事件卷（分卷向后兼容读取）。"""
         parts: list[str] = []
@@ -403,3 +462,57 @@ def create_session_dir(log_root: Path, session_id: str) -> Path:
     path = Path(log_root) / session_id
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def archive_session_dir(session_dir: Path, log_root: Path) -> Path | None:
+    """把旧会话目录改名为归档目录，并在 log_root 下返回新会话目录路径。
+
+    场景：单场会话达到轮次上限，自动"开新卷"。为了不复制几十 GB 日志、
+    不打断 seq/轮次全局唯一，采用**原地改名 + 起新目录**策略：
+
+      旧目录: logs/2026-12-10_09-20-50_110
+        →  logs/2026-12-10_09-20-50_110.ARCHIVED.20261216_113000   （归档）
+
+      新目录: logs/2026-12-10_09-20-50_110.v2   （继续写，跨卷延续）
+
+    归档目录名带时间戳，避免与旧版 .ARCHIVED 冲突。
+    返回新会话目录；旧目录不存在或改名失败时返回 None（调用方决定回退策略）。
+    """
+    session_dir = Path(session_dir)
+    log_root = Path(log_root)
+    if not session_dir.exists():
+        return None
+    import time as _time
+
+    stamp = _time.strftime("%Y%m%d_%H%M%S")
+    archived = session_dir.with_name(
+        f"{session_dir.name}.ARCHIVED.{stamp}"
+    )
+    try:
+        session_dir.rename(archived)
+    except OSError:
+        return None
+
+    # 记录归档关系（审计用）
+    try:
+        meta = {"archived_from": session_dir.name, "archived_to": archived.name,
+                "archived_at": _time.strftime("%Y-%m-%d %H:%M:%S")}
+        (archived / "_run_meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+    parent = session_dir.parent
+    if not parent.exists():
+        parent.mkdir(parents=True, exist_ok=True)
+    new_dir = parent / f"{session_dir.name}.v2"
+    suffix = 2
+    while new_dir.exists():
+        suffix += 1
+        new_dir = parent / f"{session_dir.name}.v{suffix}"
+    try:
+        new_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    return new_dir

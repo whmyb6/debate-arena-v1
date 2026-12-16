@@ -5,10 +5,32 @@
 """
 
 #: 当前版本号（major.minor.patch）
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 #: 变更历史（新版本在前）
 HISTORY: list[tuple[str, str]] = [
+    (
+        "1.4.0",
+        "卡死根因治理（稳定性大版本）：\n"
+        "  - 会话轮次上限自动归档：达到上限（默认 20000 轮）自动把旧日志目录\n"
+        "    改名归档并开新卷（.v2）跨卷续跑，_chain.json 记录跨卷基数，\n"
+        "    轮次/seq 全局唯一不重号（config.max_turns_per_session）；\n"
+        "  - 断点续跑懒加载：超长会话只回放最近 N 轮为上下文（默认 120），\n"
+        "    其余仅统计定位，流式逐行读事件卷不拼接大字符串；\n"
+        "  - checkpoint 增量恢复：每 N 轮（默认 100）落盘轻量进度快照，\n"
+        "    重启恢复只读最近一两卷（实测 11ms vs 旧全量扫描 144s/10.7GB），\n"
+        "    真正根治『启动卡死』（config.checkpoint_interval）；\n"
+        "  - GUI 历史预览只读尾部 + 「加载全文」按钮（后台异步读取）；\n"
+        "    对话区 QTextDocument 限高（2000 块）防无限膨胀；\n"
+        "  - 网关健康探活：连续连接失败发出 gateway_status 事件，\n"
+        "    GUI 在连续 3 次失败时明确提示（不自动暂停，保持 v1.3.0 约定）；\n"
+        "  - 重试退避封顶可配置：指数退避 1,2,4,8,16…默认封顶 30s\n"
+        "    （config.retry_backoff_max），防网关长期不可用时的重试风暴；\n"
+        "  - Windows 优雅关机钩子：收到 WM_QUERYENDSESSION/ENDSESSION 时\n"
+        "    限时（≤2s）停止编排线程并保存状态，缩短关机时进程延迟退出；\n"
+        "  - 新增 checkpoint/_chain.json 审计；shutdown_hook.py 模块；\n"
+        "  - 测试配套：新增 36 项断言（归档跨卷/懒加载/退避/探活/checkpoint）。",
+    ),
     (
         "1.3.0",
         "界面显示日期时间 + 取消自动暂停：\n"

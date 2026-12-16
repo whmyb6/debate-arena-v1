@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from pathlib import Path
@@ -75,7 +76,12 @@ class Orchestrator:
         self._resume_ctx: dict[str, Any] = {}
         self._resume_last_turn: int = 0
         if resume_from is not None:
-            self._resume_ctx = self._load_resume_state(Path(resume_from))
+            # 超长会话只回放最近 N 轮为上下文历史（防启动内存/IO 爆炸）；
+            # 测试中通过 config.resume_replay_turns=0 恢复"全部回放"旧行为。
+            replay = int(getattr(config, "resume_replay_turns", 120) or 0)
+            self._resume_ctx = self._load_resume_state(
+                Path(resume_from), replay_turns=replay
+            )
             self._resume_last_turn = int(self._resume_ctx.get("last_turn", 0) or 0)
 
         # 续跑时沿用旧会话目录（追加写），否则新建会话目录
@@ -91,6 +97,7 @@ class Orchestrator:
             config,
             append=resume_from is not None,
             seed_seq=self._resume_last_turn * 2,  # 每轮两条调用，作为起始兜底
+            max_volume_mb=float(config.max_event_volume_mb or 0),
         )
 
         # 若续跑：把旧轮次灌回上下文 + 恢复 seq 计数器（以事件流实测为准）
@@ -112,6 +119,8 @@ class Orchestrator:
         self._pause_event = threading.Event()  # 置位 = 暂停中
         self._thread: threading.Thread | None = None
         self._consecutive_failures = 0
+        #: 会话轮次归档基准：从续跑起点（或 0）开始，新卷内每满 limit 轮归档
+        self._roll_base_turn = int(self._resume_last_turn or 0)
         self.ctx.set_topic(config.topic)
         # 承接旧统计（断点续跑时界面数字与历史衔接）
         if resume_from is not None:
@@ -136,13 +145,21 @@ class Orchestrator:
     # -- 断点续跑状态加载 ------------------------------------------------
 
     @staticmethod
-    def _load_resume_state(session_dir: Path) -> dict[str, Any]:
+    def _load_resume_state(
+        session_dir: Path, replay_turns: int = 0
+    ) -> dict[str, Any]:
         """读取旧会话目录，重建续跑所需的全部状态。
 
+        replay_turns：需要**重建为上下文历史**的最近轮数上限。
+        <=0 表示保留全部轮（旧行为，测试用）；>0 时只把最近 N 轮
+        重建为 Turn，其余轮仅参与统计与 seq/turn 扫描——
+        **避免把超长会话（数万轮、事件含完整提示词）全部灌进内存**，
+        这是 v1 启动超长会话时系统卡死的核心性能根因。
+
         返回字段：
-          turns            list[Turn]       按时间序的完整历史（含失败轮占位）
-          last_turn        int              最大轮次
-          max_seq          int              最大 seq
+          turns            list[Turn]       上下文历史（replay 窗口内，含失败轮占位）
+          last_turn        int              最大轮次（全局）
+          max_seq          int              最大 seq（全局）
           turns_completed / turns_failed / turns_interrupted  int
           a_usage / b_usage  dict           两侧用量
           session_dir      str              原会话目录（绝对路径）
@@ -162,48 +179,197 @@ class Orchestrator:
             "session_dir": str(session_dir),
             "summaries": {},
         }
+
+        # ---- checkpoint 快速路径（增量恢复） ----
+        # 有 checkpoint 时，last_turn/max_seq/统计直接读它，只回放最近 1-2 卷
+        # 作上下文窗口，绝不全量扫描几十 GB（v1 超长会话启动卡死的根本原因）。
+        cp = Journal.read_checkpoint(session_dir) if not hasattr(
+            Journal, "_ck_disabled"
+        ) else None
+        cp_seq = 0
+        cp_vol: str | None = None
+
+        # 跨卷续跑基数：_chain.json 由后台自动归档（开新卷）时写入。
+        # 若有，则以它为**轮次/seq/统计**的起点，再叠加本卷自身的 llm_call，
+        # 保证跨卷重启后编号全局唯一不重号。
+        chain_file = session_dir / "_chain.json"
+        if chain_file.exists():
+            try:
+                chain = json.loads(chain_file.read_text(encoding="utf-8"))
+                if isinstance(chain, dict):
+                    out["last_turn"] = int(chain.get("last_turn", 0) or 0)
+                    out["max_seq"] = int(chain.get("max_seq", 0) or 0)
+                    out["turns_completed"] = int(
+                        chain.get("turns_completed", 0) or 0
+                    )
+                    out["turns_failed"] = int(chain.get("turns_failed", 0) or 0)
+                    out["turns_interrupted"] = int(
+                        chain.get("turns_interrupted", 0) or 0
+                    )
+                    out["a_usage"] = dict(chain.get("a_usage") or {})
+                    out["b_usage"] = dict(chain.get("b_usage") or {})
+            except (OSError, json.JSONDecodeError):
+                pass  # 链文件损坏时忽略，按单卷逻辑处理
+
+        # ---- 应用 checkpoint 基数（若存在） ----
+        # 优先级：chain（跨卷）< checkpoint（跨卷+轮级，更精细）。
+        # checkpoint 是轮级落盘，last_turn/max_seq/统计 比 chain 更接近当前。
+        if cp is not None:
+            try:
+                cp_seq = int(cp.get("seq", 0) or 0)
+                cp_vol = str(cp.get("event_vol") or "")
+            except (TypeError, ValueError):
+                cp_seq = 0
+                cp_vol = None
+            if cp_seq > 0:
+                out["last_turn"] = max(
+                    int(out.get("last_turn", 0) or 0),
+                    int(cp.get("last_turn", 0) or 0),
+                )
+                out["max_seq"] = max(
+                    int(out.get("max_seq", 0) or 0),
+                    int(cp.get("max_seq", 0) or 0),
+                )
+                for k in ("turns_completed", "turns_failed", "turns_interrupted"):
+                    out[k] = max(int(out.get(k, 0) or 0), int(cp.get(k, 0) or 0))
+                for side, key in (("a", "a_usage"), ("b", "b_usage")):
+                    src = cp.get(key) or {}
+                    if isinstance(src, dict):
+                        base = dict(out.get(key) or {})
+                        for f in ("prompt_tokens", "completion_tokens", "calls", "failures"):
+                            base[f] = max(int(base.get(f, 0) or 0),
+                                          int(src.get(f, 0) or 0))
+                        out[key] = base
+
+        # 需要回放上下文的卷：仅扫 checkpoint 记录卷 + 其后可能新增的卷。
+        # 事件卷号形如 events.jsonl(首卷) / events.NNNNN.jsonl。
+        def _vol_num(name: str) -> int:
+            m = re.match(r"^events(?:\.(\d+))?\.jsonl$", name or "")
+            if m and m.group(1):
+                return int(m.group(1))
+            return 1  # events.jsonl = 卷 1
+
+        cp_num = _vol_num(cp_vol) if cp_vol else 0
+        # 从 checkpoint 卷往前 2 卷开始（容忍 checkpoint 与最新卷之间还有写入）
+        scan_from = max(1, cp_num - 2) if cp_num else 1
+        only_tails = cp is not None and cp_seq > 0
+
         # 兼容事件流分卷：events.jsonl 为首卷，其余 events.NNNNN.jsonl 按卷号追加。
-        # 读取时按卷号升序拼接（保证时序），跳过缺失卷号。
-        vol_paths: list[Path] = [events_path]
+        # 先算出实际卷号列表，再按 checkpoint 需要过滤。
+        all_vols: list[tuple[int, Path]] = [(1, events_path)]
         for n in range(2, 10000):
             p = session_dir / f"events.{n:05d}.jsonl"
             if p.exists():
-                vol_paths.append(p)
+                all_vols.append((n, p))
             else:
                 break
-        text_parts: list[str] = []
-        for p in vol_paths:
-            if p.exists() and p.stat().st_size > 0:
-                try:
-                    text_parts.append(p.read_text(encoding="utf-8"))
-                except OSError:
-                    continue
-        if not text_parts:
-            return out
+        vol_paths: list[Path] = [
+            p for num, p in all_vols if (not only_tails or num >= scan_from)
+        ]
+        if not vol_paths:
+            vol_paths = [events_path]
 
-        # 按 (turn, seq) 分组：每轮最多两条调用（A 提问 / B 回答）
-        turn_map: dict[int, list[dict[str, Any]]] = {}
+        # 流式逐行扫描（不拼接大字符串）。每行包含完整提示词/响应，
+        # 超大会话下若全部转成 Turn 会内存爆炸，因此只保留窗口轮。
+        cap = int(replay_turns or 0)
+        #: 窗口轮前移阈值：动态弹出比 (last_turn - cap) 更旧的轮
+        keep_from = 0
+        #: 保留窗口轮事件 {turn: [ev, ...]}（OrderedDict 便于弹出最旧）
+        turn_store: dict[int, list[dict[str, Any]]] = {}
+        #: 流内轮级状态聚合（与窗口解耦，确保统计全量准确）：
+        #: turn -> {"a_ok": bool, "b_ok": bool, "had_a": bool, "had_b": bool, "fail": bool}
+        turn_status: dict[int, dict[str, Any]] = {}
         max_seq = 0
         last_turn = 0
-        for line in "\n".join(text_parts).splitlines():
-            line = line.strip()
-            if not line:
+        usage_sum: dict[str, dict[str, int]] = {
+            "a": {
+                "prompt_tokens": int((out.get("a_usage") or {}).get("prompt_tokens", 0) or 0),
+                "completion_tokens": int((out.get("a_usage") or {}).get("completion_tokens", 0) or 0),
+                "calls": int((out.get("a_usage") or {}).get("calls", 0) or 0),
+                "failures": int((out.get("a_usage") or {}).get("failures", 0) or 0),
+            },
+            "b": {
+                "prompt_tokens": int((out.get("b_usage") or {}).get("prompt_tokens", 0) or 0),
+                "completion_tokens": int((out.get("b_usage") or {}).get("completion_tokens", 0) or 0),
+                "calls": int((out.get("b_usage") or {}).get("calls", 0) or 0),
+                "failures": int((out.get("b_usage") or {}).get("failures", 0) or 0),
+            },
+        }
+        for p in vol_paths:
+            if not p.exists() or p.stat().st_size <= 0:
                 continue
             try:
-                ev = json.loads(line)
-            except json.JSONDecodeError:
+                fh = open(p, "r", encoding="utf-8")
+            except OSError:
                 continue
-            if ev.get("type") != "llm_call":
-                continue
-            seq = int(ev.get("seq", 0) or 0)
-            turn = int(ev.get("turn", 0) or 0)
-            max_seq = max(max_seq, seq)
-            last_turn = max(last_turn, turn)
-            turn_map.setdefault(turn, []).append(ev)
+            try:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if ev.get("type") != "llm_call":
+                        continue
+                    try:
+                        seq = int(ev.get("seq", 0) or 0)
+                        turn = int(ev.get("turn", 0) or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if seq > max_seq:
+                        max_seq = seq
+                    if turn > last_turn:
+                        last_turn = turn
 
-        # 重建 Turn
-        for t in sorted(turn_map):
-            calls = sorted(turn_map[t], key=lambda e: int(e.get("seq", 0)))
+                    # 统计：checkpoint 模式下只为 checkpoint 之后的新行累加
+                    # （基数已在上方应用，避免与 checkpoint 重复计数）
+                    is_new = seq > cp_seq
+                    if not only_tails or is_new:
+                        key = "a" if str(ev.get("speaker", "")) == Speaker.A.value else "b"
+                        ok_this = str(ev.get("status", "")) == "ok"
+                        usage_sum[key]["calls"] += 1
+                        if not ok_this:
+                            usage_sum[key]["failures"] += 1
+                        else:
+                            u = ev.get("usage") or {}
+                            if isinstance(u, dict):
+                                usage_sum[key]["prompt_tokens"] += int(u.get("prompt_tokens", 0) or 0)
+                                usage_sum[key]["completion_tokens"] += int(u.get("completion_tokens", 0) or 0)
+
+                    # 轮级状态聚合（与窗口无关的全量口径；checkpoint 模式下仅新行）
+                    if not only_tails or is_new:
+                        ts = turn_status.setdefault(turn, {
+                            "a_ok": False, "b_ok": False,
+                            "had_a": False, "had_b": False, "fail": False,
+                        })
+                        if key == "a":
+                            ts["had_a"] = True
+                            if ok_this:
+                                ts["a_ok"] = True
+                        else:
+                            ts["had_b"] = True
+                            if ok_this:
+                                ts["b_ok"] = True
+                        if not ok_this:
+                            ts["fail"] = True
+
+                    # 上下文轮：仅保留窗口
+                    if cap > 0:
+                        # 最近 cap 轮：轮号 > last_turn - cap 的保留
+                        keep_from = last_turn - cap + 1
+                        turn_store.setdefault(turn, []).append(ev)
+                        while turn_store and next(iter(turn_store)) < keep_from:
+                            turn_store.pop(next(iter(turn_store)))
+                    else:
+                        turn_store.setdefault(turn, []).append(ev)
+            finally:
+                fh.close()
+
+        # 重建 Turn（仅窗口轮）
+        for t in sorted(turn_store):
+            calls = sorted(turn_store[t], key=lambda e: int(e.get("seq", 0)))
             turn = Turn(index=t)
             for e in calls:
                 spk = str(e.get("speaker", ""))
@@ -230,43 +396,32 @@ class Orchestrator:
                 turn.error = "双方调用失败"
             out["turns"].append(turn)
 
-        # 统计归集
-        completed = failed = interrupted = 0
-        for turn in out["turns"]:
-            if turn.failed:
-                failed += 1
-            elif turn.question and turn.answer:
-                completed += 1
-            # 只有提问没有回答且未标记失败 → 中断轮
-            elif turn.question and not turn.answer:
-                interrupted += 1
-        out["turns_completed"] = completed
-        out["turns_failed"] = failed
-        out["turns_interrupted"] = interrupted
-        out["last_turn"] = last_turn
-        out["max_seq"] = max_seq
+        if not turn_store and last_turn == 0:
+            # 没有任何 llm_call：可能是空目录/损坏
+            out["max_seq"] = max_seq
+            return out
 
-        # 两侧用量
-        usage_sum: dict[str, dict[str, int]] = {
-            "a": {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0, "failures": 0},
-            "b": {"prompt_tokens": 0, "completion_tokens": 0, "calls": 0, "failures": 0},
-        }
-        for ev in turn_map.values():
-            for e in ev:
-                key = "a" if str(e.get("speaker", "")) == Speaker.A.value else "b"
-                usage_sum[key]["calls"] += 1
-                if str(e.get("status", "")) != "ok":
-                    usage_sum[key]["failures"] += 1
-                    continue
-                u = e.get("usage") or {}
-                if isinstance(u, dict):
-                    usage_sum[key]["prompt_tokens"] += int(u.get("prompt_tokens", 0) or 0)
-                    usage_sum[key]["completion_tokens"] += int(
-                        u.get("completion_tokens", 0) or 0
-                    )
+        # 流内全量轮级统计（与窗口裁剪解耦）
+        completed = failed = interrupted = 0
+        for t in turn_status.values():
+            if t.get("fail"):
+                failed += 1
+            elif t.get("a_ok") and t.get("b_ok"):
+                completed += 1
+            elif t.get("had_a") and not t.get("b_ok"):
+                interrupted += 1
+        # 跨卷/普通续跑统一口径：
+        #   chain 存在时其快照为「归档那一刻」的基数 → 本卷流内另计（全量可加）
+        #   无 chain 时本卷流内即全量
+        out["turns_completed"] = int(out.get("turns_completed", 0) or 0) + completed
+        out["turns_failed"] = int(out.get("turns_failed", 0) or 0) + failed
+        out["turns_interrupted"] = (
+            int(out.get("turns_interrupted", 0) or 0) + interrupted
+        )
+        out["last_turn"] = max(int(out.get("last_turn", 0) or 0), last_turn)
+        out["max_seq"] = max(int(out.get("max_seq", 0) or 0), max_seq)
         out["a_usage"] = usage_sum["a"]
         out["b_usage"] = usage_sum["b"]
-        out["max_seq"] = max_seq
         return out
 
     # -- 状态 --------------------------------------------------------------
@@ -385,6 +540,170 @@ class Orchestrator:
         self._thread.join(timeout=timeout)
         return not self._thread.is_alive()
 
+    # -- 自动归档（会话轮次上限） ------------------------------------------
+
+    def _roll_to_new_volume(self, turn_index: int) -> bool:
+        """当前会话达到轮次上限时，自动归档并开新卷。
+
+        为保证跨卷可追溯且不产生复制 I/O：
+          1. 把旧目录改名 .ARCHIVED.<时间戳>（原地 rename，秒级完成）；
+          2. 在新目录写 _chain.json，记录 (last_turn, max_seq, 统计基数)；
+          3. 更新 self.session_dir / self.session_id；
+          4. 更新 state.json（下次重启从新卷续跑）。
+        返回是否成功（调用方决定是否终止会话）。
+        """
+        try:
+            from journal import archive_session_dir
+            from state import keep_running_session
+
+            if self.session_dir is None:
+                return False
+            base = self.session_dir.name
+            # 在归档/替换之前捕获旧 journal 的 seq（之后 self.journal 会被替换成新对象）
+            old_max_seq = int(self.journal._seq)  # type: ignore[attr-defined]
+            new_dir = archive_session_dir(self.session_dir, self.log_root)
+            if new_dir is None:
+                self._emit("log", {
+                    "message": "会话归档失败（目录改名异常），本场会话将到此为止。"
+                               "请手动整理 logs 目录后重新开始。",
+                    "level": "error",
+                })
+                self.journal.log_event("volume_roll_failed", turn=turn_index)
+                return False
+
+            # 新的 Journal 直接指向新目录（无历史则初始化表头），
+            # seq 接续旧卷最大 seq，保证跨卷不重号。
+            new_journal = Journal(
+                new_dir,
+                self.config,
+                append=False,
+                seed_seq=old_max_seq,
+                max_volume_mb=float(self.config.max_event_volume_mb or 0),
+            )
+            # 直接替换目录与 journal
+            self.session_dir = new_dir
+            self.session_id = new_dir.name
+            self.journal = new_journal
+
+            # 写 chain：跨卷基数
+            chain = {
+                "base_session": self.session_id,
+                "archived_from": base,
+                "last_turn": int(turn_index),
+                "max_seq": int(old_max_seq),
+                "turns_completed": int(self.stats.turns_completed),
+                "turns_failed": int(self.stats.turns_failed),
+                "turns_interrupted": int(self.stats.turns_interrupted),
+                "a_usage": {
+                    "prompt_tokens": int(self.stats.a.prompt_tokens),
+                    "completion_tokens": int(self.stats.a.completion_tokens),
+                    "calls": int(self.stats.a.calls),
+                    "failures": int(self.stats.a.failures),
+                },
+                "b_usage": {
+                    "prompt_tokens": int(self.stats.b.prompt_tokens),
+                    "completion_tokens": int(self.stats.b.completion_tokens),
+                    "calls": int(self.stats.b.calls),
+                    "failures": int(self.stats.b.failures),
+                },
+                "archived_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            try:
+                (self.session_dir / "_chain.json").write_text(
+                    json.dumps(chain, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+
+            # 更新 state.json 指向新目录
+            try:
+                keep_running_session(
+                    str(self.session_dir), self.config.topic,
+                    RunState.RUNNING, self.config,
+                )
+            except Exception:
+                pass
+
+            # 新卷首个 checkpoint：让跨卷续跑走快速路径
+            try:
+                self.journal.write_checkpoint(self._checkpoint_snapshot(turn_index))
+            except Exception:
+                pass
+
+            # 告知界面
+            self._emit("log", {
+                "message": (
+                    f"会话轮次达到上限（{self.config.max_turns_per_session} 轮），"
+                    f"已自动归档旧日志并开启新卷。\n"
+                    f"  归档：{Path(base)}\n"
+                    f"  新卷：{self.session_dir}"
+                ),
+                "level": "warning",
+            })
+            return True
+        except Exception as exc:
+            self._emit("log", {
+                "message": f"自动归档异常：{exc}",
+                "level": "error",
+            })
+            return False
+
+    def _maybe_roll(self, turn_index: int) -> bool:
+        """检查是否到达会话轮次上限；是则自动归档并跨卷续跑。
+
+        生产路径 _run_loop 与测试路径 run_synchronously 均调用，保证行为一致。
+        返回 True 表示未触发归档（继续）；False 表示归档失败（应终止会话）。
+
+        归档后重置基准：每个新卷独立计算轮数上限（避免同一轮重复触发归档）。
+        """
+        limit = int(self.config.max_turns_per_session or 0)
+        if limit <= 0:
+            return True
+        base = getattr(self, "_roll_base_turn", 0)
+        if turn_index - base < limit:
+            return True
+        if not self._roll_to_new_volume(turn_index):
+            self._emit("log", {
+                "message": "会话归档失败，本场已停止。请手动整理 logs 目录后重启。",
+                "level": "error",
+            })
+            return False
+        # 归档成功：重置本卷基准，新卷从当前轮重新计上限
+        self._roll_base_turn = turn_index
+        self._emit("log", {
+            "message": (
+                f"已开启新卷，新卷内轮次从第 {turn_index} 轮起重新计数。"
+            ),
+            "level": "info",
+        })
+        return True
+
+    def _checkpoint_snapshot(self, turn_index: int) -> dict[str, Any]:
+        """构造写 checkpoint 用的进度快照（last_turn/max_seq/统计）。"""
+        try:
+            return {
+                "last_turn": int(turn_index),
+                "max_seq": int(self.journal._seq),  # type: ignore[attr-defined]
+                "turns_completed": int(self.stats.turns_completed),
+                "turns_failed": int(self.stats.turns_failed),
+                "turns_interrupted": int(self.stats.turns_interrupted),
+                "a_usage": {
+                    "prompt_tokens": int(self.stats.a.prompt_tokens),
+                    "completion_tokens": int(self.stats.a.completion_tokens),
+                    "calls": int(self.stats.a.calls),
+                    "failures": int(self.stats.a.failures),
+                },
+                "b_usage": {
+                    "prompt_tokens": int(self.stats.b.prompt_tokens),
+                    "completion_tokens": int(self.stats.b.completion_tokens),
+                    "calls": int(self.stats.b.calls),
+                    "failures": int(self.stats.b.failures),
+                },
+            }
+        except Exception:
+            return {"last_turn": int(turn_index)}
+
     # -- 主循环 ------------------------------------------------------------
 
     def _run_loop(self) -> None:
@@ -419,6 +738,9 @@ class Orchestrator:
         })
 
         turn_index = self._resume_last_turn
+        #: checkpoint 落盘节流：每 N 轮写一次（减少磁盘小写）
+        ck_interval = max(1, int(getattr(self.config, "checkpoint_interval", 100) or 100))
+        ck_last_seq = 0
         try:
             # >>> 无限循环：不设轮次上限，仅由停止信号或致命错误终止 <<<
             while not self._stop_event.is_set():
@@ -427,6 +749,22 @@ class Orchestrator:
 
                 turn_index += 1
                 self._run_one_turn(turn_index)
+
+                # ---- 会话轮次上限：自动归档并跨卷续跑 ----
+                # 防止单目录无限膨胀（超长会话拖垮 I/O 与磁盘）。
+                if not self._maybe_roll(turn_index):
+                    self._stop_event.set()
+                    break
+
+                # ---- 检查点落盘（增量恢复用） ----
+                try:
+                    ck_seq = int(self.journal._seq)  # type: ignore[attr-defined]
+                    if ck_seq - ck_last_seq >= ck_interval:
+                        ck_last_seq = ck_seq
+                        self.journal.write_checkpoint(self._checkpoint_snapshot(turn_index))
+                except Exception:
+                    pass
+
                 # 空转保护已按用户要求移除（v1.3.0）：
                 # 连续失败不再自动暂停，仅保留统计计数供界面展示，
                 # 由用户手动决定暂停/停止。
@@ -620,6 +958,7 @@ class Orchestrator:
             max_retries=max(0, int(self.config.max_retries)),
             cancel_event=self._immediate_event,
             on_retry=_on_retry,
+            backoff_max=float(getattr(self.config, "retry_backoff_max", 30.0) or 30.0),
         )
 
         # ---- 留痕：无论成败都记录完整提示词 ----
@@ -675,7 +1014,22 @@ class Orchestrator:
                 "message": f"{speaker.label} 调用失败：{result.error}",
                 "level": "error",
             })
+            # 网关健康探活：连续失败时向界面发出状态事件（供提示，不自动暂停）
+            self._consecutive_failures += 1
+            self._emit("gateway_status", {
+                "ok": False,
+                "consecutive_failures": self._consecutive_failures,
+                "error": result.error,
+            })
+            self._emit("stats", self.stats.snapshot())
             return None
+
+        # 单次成功：重置连续失败计数（网关恢复）
+        self._consecutive_failures = 0
+        self._emit("gateway_status", {
+            "ok": True,
+            "consecutive_failures": 0,
+        })
 
         # 有正文但被 token 截断：如实提示，不静默把半句话当完整论点
         if result.truncated:
@@ -706,4 +1060,13 @@ class Orchestrator:
             if self._stop_event.is_set():
                 break
             self._run_one_turn(i)
+            if not self._maybe_roll(i):
+                self._stop_event.set()
+                break
+            try:
+                ival = max(1, int(getattr(self.config, "checkpoint_interval", 100) or 100))
+                if i % ival == 0:
+                    self.journal.write_checkpoint(self._checkpoint_snapshot(i))
+            except Exception:
+                pass
         self._set_state(RunState.STOPPED)

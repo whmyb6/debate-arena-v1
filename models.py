@@ -101,6 +101,8 @@ class SpeakerConfig:
     timeout: float = 180.0
     #: 附加请求头，形如 {"X-Foo": "bar"}，用于特殊网关
     extra_headers: dict[str, str] = field(default_factory=dict)
+    #: 重试退避封顶秒数（指数退避 1,2,4,... 不超过该值）；从 SessionConfig 透传
+    retry_backoff_max: float = 30.0
 
     # -- 派生 --------------------------------------------------------------
 
@@ -165,6 +167,21 @@ class SessionConfig:
     max_retries: int = 3
     #: 是否保存原始响应全文到日志
     log_raw_response: bool = True
+    #: 单场会话的轮次上限；达到后自动归档旧卷并开新会话目录（跨卷续跑）。
+    #: 0 表示不限制（保持旧行为）。默认 20000，避免单目录无限膨胀。
+    max_turns_per_session: int = 20000
+    #: 单卷事件日志体积上限（MB）；0 表示不分卷（旧行为）。
+    max_event_volume_mb: float = 64.0
+    #: 单次调用重试退避的封顶秒数（指数退避 1,2,4,... 不超过该值）。
+    #: 防止网关持续不可用时无限退避拖死系统。
+    retry_backoff_max: float = 30.0
+    #: 断点续跑时回放为上下文历史的最近轮数。
+    #: 超长会话（数万轮）只回放最近 N 轮，避免启动时内存/IO 爆炸；
+    #: 其余仅做统计与轮次定位。0 表示回放全部（旧行为，测试用）。
+    resume_replay_turns: int = 120
+    #: checkpoint 落盘间隔（轮）：每 N 轮写一次轻量进度快照，
+    #: 供断点续跑做增量恢复（避免重读几十 GB 历史）。0 表示关闭。
+    checkpoint_interval: int = 100
 
     def to_dict(self, *, mask: bool = True) -> dict[str, Any]:
         return {
@@ -178,6 +195,11 @@ class SessionConfig:
             "stop_mode": self.stop_mode.value,
             "max_retries": self.max_retries,
             "log_raw_response": self.log_raw_response,
+            "max_turns_per_session": self.max_turns_per_session,
+            "max_event_volume_mb": self.max_event_volume_mb,
+            "retry_backoff_max": self.retry_backoff_max,
+            "resume_replay_turns": self.resume_replay_turns,
+            "checkpoint_interval": self.checkpoint_interval,
         }
 
     @classmethod
@@ -200,6 +222,21 @@ class SessionConfig:
             pass
         cfg.max_retries = int(data.get("max_retries", cfg.max_retries))
         cfg.log_raw_response = bool(data.get("log_raw_response", True))
+        cfg.max_turns_per_session = int(
+            data.get("max_turns_per_session", cfg.max_turns_per_session)
+        )
+        cfg.max_event_volume_mb = float(
+            data.get("max_event_volume_mb", cfg.max_event_volume_mb)
+        )
+        cfg.retry_backoff_max = float(
+            data.get("retry_backoff_max", cfg.retry_backoff_max)
+        )
+        cfg.resume_replay_turns = int(
+            data.get("resume_replay_turns", cfg.resume_replay_turns)
+        )
+        cfg.checkpoint_interval = int(
+            data.get("checkpoint_interval", cfg.checkpoint_interval)
+        )
         return cfg
 
     def get_speaker(self, speaker: Speaker) -> SpeakerConfig:
