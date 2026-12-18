@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -855,6 +856,363 @@ def test_config_persistence() -> None:
             cfgmod.SECRETS_PATH = orig_sec
 
 
+def test_volume_archive_and_chain() -> None:
+    """[15] v1.4.0：会话轮次上限自动归档 + 跨卷续跑链。"""
+    print("\n[15] v1.4.0：会话轮次上限归档与跨卷续跑")
+    from journal import archive_session_dir
+    from orchestrator import Orchestrator
+
+    # 15.1 归档改名
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        old = root / "2026-12-10_09-20-50_110"
+        old.mkdir()
+        (old / "events.jsonl").write_text("x", encoding="utf-8")
+        new = archive_session_dir(old, root)
+        check("归档后原目录被改名", new is not None and not old.exists())
+        check("新目录以 .v2 结尾", new is not None and new.name.endswith(".v2"),
+              str(new))
+        arch = list(root.glob("*.ARCHIVED.*"))
+        check("产生归档目录", len(arch) == 1, str([a.name for a in arch]))
+
+    # 15.2 端到端：2 轮上限 → 跑 3 轮触发归档 → 跨卷续跑
+    with MockServer() as srv, tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+
+        def _cfg(limit: int) -> SessionConfig:
+            cfg = SessionConfig(topic="测试辩题：AI 是否应有权利")
+            cfg.speaker_a = SpeakerConfig(
+                name="A", label="提问方", base_url=srv.base_url, model="mock-a",
+                api_key="sk-a", system_prompt="你是提问方", max_tokens=64)
+            cfg.speaker_b = SpeakerConfig(
+                name="B", label="回答方", base_url=srv.base_url, model="mock-b",
+                api_key="sk-b", system_prompt="你是回答方", max_tokens=64)
+            cfg.max_turns_per_session = limit
+            # v1.4.1 起默认不开新卷；此用例显式开启以覆盖旧跨卷链行为
+            cfg.volume_roll_enabled = True
+            cfg.prune_archives_on_start = False
+            return cfg
+
+        orch = Orchestrator(_cfg(2), log_root=root)
+        orch.run_synchronously(max_turns=3)  # 第2轮归档 → 新卷内跑第3轮
+        live = [d for d in root.iterdir() if ".ARCHIVED." not in d.name]
+        arch = [d for d in root.iterdir() if ".ARCHIVED." in d.name]
+        v2 = [d for d in live if d.name.endswith(".v2")]
+        check("自动产生归档与新卷", len(arch) >= 1 and len(v2) == 1,
+              f"arch={len(arch)} v2={len(v2)}")
+        chain_file = v2[0] / "_chain.json" if v2 else None
+        check("新卷含 _chain.json", chain_file is not None and chain_file.exists())
+        if chain_file and chain_file.exists():
+            chain = json.loads(chain_file.read_text(encoding="utf-8"))
+            check("chain.last_turn=2", int(chain.get("last_turn", 0)) == 2,
+                  str(chain.get("last_turn")))
+            check("chain.max_seq=4", int(chain.get("max_seq", 0)) == 4,
+                  str(chain.get("max_seq")))
+
+        # 15.3 跨卷 resume
+        if v2:
+            r2 = Orchestrator(_cfg(100), resume_from=v2[0], log_root=root)
+            check("跨卷 resume 轮次接续=3（本卷含第3轮）",
+                  r2._resume_last_turn == 3, str(r2._resume_last_turn))
+            check("跨卷 resume 统计承接=3",
+                  r2.stats.turns_completed == 3, str(r2.stats.turns_completed))
+            check("跨卷 resume seq 接续=6", r2.journal._seq == 6, str(r2.journal._seq))
+            r2.run_synchronously(max_turns=2)
+            calls = [e for e in r2.journal.events() if e.get("type") == "llm_call"]
+            seqs = sorted(int(e["seq"]) for e in calls)
+            check("跨卷续跑 seq 全局连续(5..10)", seqs == [5, 6, 7, 8, 9, 10], str(seqs))
+            check("跨卷续跑轮次 3/4/5",
+                  sorted(set(int(e["turn"]) for e in calls)) == [3, 4, 5],
+                  str(sorted(set(int(e["turn"]) for e in calls))))
+            # _chain.json 保留在独立的旧卷，不污染新卷内容
+            tr_text = (v2[0] / "transcript.md").read_text(encoding="utf-8")
+            check("新卷 transcript 已初始化", "对话博弈记录" in tr_text)
+
+
+def test_resume_replay_window() -> None:
+    """[16] v1.4.0：断点续跑懒加载（replay 窗口限制内存/IO）。"""
+    print("\n[16] v1.4.0：断点续跑懒加载（replay 窗口）")
+    from orchestrator import Orchestrator
+
+    with MockServer() as srv, tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+
+        def _cfg(replay: int = 0) -> SessionConfig:
+            cfg = SessionConfig(topic="测试辩题：AI 是否应有权利")
+            cfg.speaker_a = SpeakerConfig(
+                name="A", label="提问方", base_url=srv.base_url, model="mock-a",
+                api_key="sk-a", system_prompt="你是提问方", max_tokens=64)
+            cfg.speaker_b = SpeakerConfig(
+                name="B", label="回答方", base_url=srv.base_url, model="mock-b",
+                api_key="sk-b", system_prompt="你是回答方", max_tokens=64)
+            cfg.resume_replay_turns = replay
+            return cfg
+
+        # 先跑 5 轮作为旧会话
+        old = Orchestrator(_cfg(), log_root=root)
+        old.run_synchronously(max_turns=5)
+        old_dir = old.session_dir
+        check("旧会话跑完 5 轮", old.stats.turns_completed == 5,
+              str(old.stats.turns_completed))
+
+        # replay=0：全部回放（旧行为）
+        r_all = Orchestrator(_cfg(0), resume_from=old_dir, log_root=root)
+        check("replay=0 全量回放 5 轮", r_all.ctx.total_turns == 5,
+              str(r_all.ctx.total_turns))
+
+        # replay=3：只回放最近 3 轮，但全局统计/seq 不受影响
+        r_win = Orchestrator(_cfg(3), resume_from=old_dir, log_root=root)
+        check("replay=3 只回放最近 3 轮", r_win.ctx.total_turns == 3,
+              str(r_win.ctx.total_turns))
+        check("replay=3 轮次接续仍为 5", r_win._resume_last_turn == 5,
+              str(r_win._resume_last_turn))
+        check("replay=3 seq 仍接续 10", r_win.journal._seq == 10,
+              str(r_win.journal._seq))
+        check("replay=3 统计仍为 5 轮", r_win.stats.turns_completed == 5,
+              str(r_win.stats.turns_completed))
+
+
+def test_retry_backoff_cap() -> None:
+    """[17] v1.4.0：重试退避封顶（防无限退避拖死系统）。"""
+    print("\n[17] v1.4.0：重试退避封顶")
+    from llm_client import LlmClient
+
+    with MockServer() as srv, tempfile.TemporaryDirectory() as tmp:
+        # 服务端持续 500 → 必然走退避
+        srv.state.failures = ["500"] * 100
+        cfg = SpeakerConfig(base_url=srv.base_url, model="m", max_tokens=32)
+        waited: list[float] = []
+
+        def _on_retry(attempt, wait, err):
+            waited.append(wait)
+
+        start = time.time()
+        res = LlmClient(cfg).chat_with_retry(
+            [ChatMessage(role="user", content="x")],
+            max_retries=4,  # 退避: 1,2,4,8
+            backoff_max=3.0,  # 封顶 3s → 实际 1,2,3,3
+            on_retry=_on_retry,
+        )
+        elapsed = time.time() - start
+        check("退避被封顶（1,2,3,3）", waited == [1.0, 2.0, 3.0, 3.0], str(waited))
+        check("总耗时≈9s（比默认 15s 短）", 7.0 <= elapsed <= 12.0,
+              f"{elapsed:.1f}s")
+        check("最终仍失败", not res.ok, res.error)
+
+        # 默认封顶 16（不传 backoff_max）
+        waited.clear()
+        LlmClient(cfg).chat_with_retry(
+            [ChatMessage(role="user", content="x")], max_retries=6,
+            on_retry=_on_retry,
+        )
+        check("默认退避 1,2,4,8,16,16", waited == [1.0, 2.0, 4.0, 8.0, 16.0, 16.0],
+              str(waited))
+
+
+def test_gateway_status_event() -> None:
+    """[18] v1.4.0：网关健康探活事件（连续失败提示，不自动暂停）。"""
+    print("\n[18] v1.4.0：网关健康探活事件")
+    from orchestrator import Orchestrator
+
+    with MockServer() as srv, tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        # 服务端持续连接失败（端口回绝）→ 每轮 A/B 各失败
+        dead_url = f"http://127.0.0.1:{free_port()}/v1"
+        cfg = SessionConfig(topic="t")
+        cfg.speaker_a = SpeakerConfig(
+            name="A", label="提问方", base_url=dead_url, model="m",
+            api_key="sk-a", timeout=1, max_tokens=32)
+        cfg.speaker_b = SpeakerConfig(
+            name="B", label="回答方", base_url=dead_url, model="m",
+            api_key="sk-b", timeout=1, max_tokens=32)
+        cfg.max_retries = 0
+        evs: list[tuple[str, dict]] = []
+
+        orch = Orchestrator(cfg, on_event=lambda t, p: evs.append((t, p)),
+                            log_root=root)
+        orch.run_synchronously(max_turns=2)
+        gate = [p for t, p in evs if t == "gateway_status"]
+        check("产生 gateway_status 事件", len(gate) >= 1, str(len(gate)))
+        fails = [int(p.get("consecutive_failures", 0) or 0) for p in gate if not p.get("ok")]
+        check("连续失败计数递增", len(fails) > 0 and fails[-1] >= 2, str(fails))
+        # 不自动暂停（v1.3.0 要求），状态应为 RUNNING→STOPPED（同步跑完）
+        states = [p.get("state") for t, p in evs if t == "state"]
+        check("无 PAUSED 状态（不自动暂停）", "PAUSED" not in states, str(states))
+
+
+def test_checkpoint_fast_resume() -> None:
+    """[19] v1.4.0：checkpoint 增量恢复（避免重读几十 GB 历史）。"""
+    print("\n[19] v1.4.0：checkpoint 增量恢复")
+    from journal import Journal
+    from orchestrator import Orchestrator
+
+    with MockServer() as srv, tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+
+        def _cfg(replay: int = 0) -> SessionConfig:
+            cfg = SessionConfig(topic="测试辩题：AI 是否应有权利")
+            cfg.speaker_a = SpeakerConfig(
+                name="A", label="提问方", base_url=srv.base_url, model="mock-a",
+                api_key="sk-a", system_prompt="你是提问方", max_tokens=64)
+            cfg.speaker_b = SpeakerConfig(
+                name="B", label="回答方", base_url=srv.base_url, model="mock-b",
+                api_key="sk-b", system_prompt="你是回答方", max_tokens=64)
+            cfg.resume_replay_turns = replay
+            cfg.checkpoint_interval = 2  # 每 2 轮落盘
+            return cfg
+
+        # 跑 5 轮 → 每 2 轮写 checkpoint（第 2、4 轮）
+        old = Orchestrator(_cfg(), log_root=root)
+        old.run_synchronously(max_turns=5)
+        old_dir = old.session_dir
+        ck_file = old_dir / "_checkpoint.json"
+        check("产生 checkpoint 文件", ck_file.exists())
+
+        # 重新读取 → 快速路径只读尾部卷；轮次/seq/统计必须精确
+        r = Orchestrator(_cfg(3), resume_from=old_dir, log_root=root)
+        check("checkpoint 快速 resume 轮次接续=5", r._resume_last_turn == 5,
+              str(r._resume_last_turn))
+        check("checkpoint 快速 resume seq 接续=10", r.journal._seq == 10,
+              str(r.journal._seq))
+        check("checkpoint 快速 resume 统计完成 5 轮", r.stats.turns_completed == 5,
+              str(r.stats.turns_completed))
+        check("resume 上下文=最近3轮", r.ctx.total_turns == 3,
+              str(r.ctx.total_turns))
+
+        # 新会话继续跑 3 轮再重启 → 仍在快速路径下精确
+        r.run_synchronously(max_turns=3)
+        ck_file2 = old_dir / "_checkpoint.json"
+        check("继续运行后 checkpoint 更新", ck_file2.exists())
+        r2 = Orchestrator(_cfg(3), resume_from=old_dir, log_root=root)
+        check("二次恢复轮次=8", r2._resume_last_turn == 8,
+              str(r2._resume_last_turn))
+        check("二次恢复 seq=16", r2.journal._seq == 16, str(r2.journal._seq))
+
+        # checkpoint 内容正确性：last_turn >= 5，含 a_usage
+        ck = Journal.read_checkpoint(old_dir)
+        check("checkpoint 内容完整",
+              ck is not None and int(ck.get("last_turn", 0) or 0) >= 5
+              and ck.get("a_usage") is not None,
+              str(ck))
+
+        # 损坏/缺失 checkpoint 时优雅回退到全量扫描（不崩溃）
+        (old_dir / "_checkpoint.json").rename(old_dir / "_checkpoint.json.bak")
+        r3 = Orchestrator(_cfg(3), resume_from=old_dir, log_root=root)
+        check("checkpoint 缺失时回退全量扫描", r3._resume_last_turn == 8,
+              str(r3._resume_last_turn))
+        (old_dir / "_checkpoint.json.bak").rename(old_dir / "_checkpoint.json")
+
+
+# --------------------------------------------------------------------------
+
+def test_archive_retention_and_no_new_volume() -> None:
+    """[20] v1.4.1：归档保留上限 + 禁用开新卷。"""
+    from journal import (
+        archive_session_dir,
+        list_archived_volumes,
+        prune_archived_volumes,
+    )
+    from orchestrator import Orchestrator
+
+    print("\n[20] v1.4.1：归档保留上限与禁用开新卷")
+
+    # 16.1 默认配置与序列化
+    cfg = SessionConfig()
+    check("默认禁用开新卷", cfg.volume_roll_enabled is False)
+    check("默认归档保留 2 份", cfg.max_archived_volumes == 2)
+    check("默认总量上限 80GB", abs(cfg.max_archived_total_gb - 80.0) < 1e-6)
+    check("默认启动清理开启", cfg.prune_archives_on_start is True)
+    loaded = SessionConfig.from_dict({
+        "max_archived_volumes": 5,
+        "max_archived_total_gb": 12.5,
+        "volume_roll_enabled": True,
+        "prune_archives_on_start": False,
+    })
+    check("from_dict 读取保留上限", loaded.max_archived_volumes == 5
+          and abs(loaded.max_archived_total_gb - 12.5) < 1e-6
+          and loaded.volume_roll_enabled is True
+          and loaded.prune_archives_on_start is False)
+    dumped = loaded.to_dict()
+    check("to_dict 回写新字段", dumped["max_archived_volumes"] == 5
+          and dumped["max_archived_total_gb"] == 12.5
+          and dumped["volume_roll_enabled"] is True
+          and dumped["prune_archives_on_start"] is False)
+
+    # 16.2 按份数清理（保留最新 2 卷）
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for i in range(5):
+            p = root / f"2026-12-10_09-20-50_110.v2.ARCHIVED.20261218_00000{i}"
+            p.mkdir()
+            (p / "events.jsonl").write_bytes(b"x" * 1024)
+            os.utime(p, (1000 + i, 1000 + i))
+        result = prune_archived_volumes(root, max_volumes=2, max_total_gb=0)
+        check("份数上限删除 3 个旧卷", len(result["removed"]) == 3)
+        check("份数上限无失败", len(result["failed"]) == 0)
+        left = [p.name for p in list_archived_volumes(root)]
+        check("仅保留最新 2 卷", len(left) == 2 and left[-1].endswith("000004"),
+              str(left))
+
+    # 16.3 总量上限（与份数上限同时生效）
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for i in range(3):
+            p = root / f"2026-12-10_09-20-50_110.v2.ARCHIVED.20261218_00001{i}"
+            p.mkdir()
+            (p / "events.jsonl").write_bytes(b"x" * 4096)
+            os.utime(p, (2000 + i, 2000 + i))
+        cap = 4096 * 1.5 / 1024 ** 3
+        prune_archived_volumes(root, max_volumes=10, max_total_gb=cap)
+        check("总量上限只留 1 卷", len(list_archived_volumes(root)) == 1,
+              str([p.name for p in list_archived_volumes(root)]))
+
+    # 16.4 归档函数内直接执行保留清理
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for i in range(2):
+            p = root / f"2026-12-10_09-20-50_110.v2.ARCHIVED.20261218_00002{i}"
+            p.mkdir()
+            (p / "events.jsonl").write_text("x", encoding="utf-8")
+            os.utime(p, (3000 + i, 3000 + i))
+        old = root / "2026-12-10_09-20-50_110"
+        old.mkdir()
+        (old / "events.jsonl").write_text("x", encoding="utf-8")
+        new = archive_session_dir(
+            old, root, max_archived_volumes=2, max_archived_total_gb=0
+        )
+        check("带保留参数的归档仍返回新卷", new is not None and new.name.endswith(".v2"))
+        check("归档后仅剩 2 个归档卷", len(list_archived_volumes(root)) == 2,
+              str([p.name for p in list_archived_volumes(root)]))
+
+    # 16.5 端到端：禁用开新卷 → 到上限即停止，不产生归档/新卷
+    with MockServer() as srv, tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+
+        def _cfg2(limit: int) -> SessionConfig:
+            c = SessionConfig(topic="测试辩题：归档保留")
+            c.speaker_a = SpeakerConfig(
+                name="A", label="提问方", base_url=srv.base_url, model="mock-a",
+                api_key="sk-a", system_prompt="你是提问方", max_tokens=64)
+            c.speaker_b = SpeakerConfig(
+                name="B", label="回答方", base_url=srv.base_url, model="mock-b",
+                api_key="sk-b", system_prompt="你是回答方", max_tokens=64)
+            c.max_turns_per_session = limit
+            c.volume_roll_enabled = False
+            c.prune_archives_on_start = False
+            return c
+
+        orch = Orchestrator(_cfg2(2), log_root=root)
+        orch.run_synchronously(max_turns=3)
+        live = [d for d in root.iterdir() if ".ARCHIVED." not in d.name]
+        arch = [d for d in root.iterdir() if ".ARCHIVED." in d.name]
+        check("禁用开新卷后无归档产生", len(arch) == 0, str([d.name for d in arch]))
+        check("禁用开新卷后无 .v2 新卷", not any(d.name.endswith(".v2") for d in live))
+        events = orch.journal.events()
+        check("记录 volume_roll_disabled 事件",
+              any(e.get("type") == "volume_roll_disabled" for e in events))
+        check("达到轮次上限后停止", orch._stop_event.is_set())
+
+
 # --------------------------------------------------------------------------
 
 def main() -> int:
@@ -877,6 +1235,12 @@ def main() -> int:
     test_reasoning_truncation()
     test_connection_test_robustness()
     test_config_persistence()
+    test_volume_archive_and_chain()
+    test_resume_replay_window()
+    test_retry_backoff_cap()
+    test_gateway_status_event()
+    test_checkpoint_fast_resume()
+    test_archive_retention_and_no_new_volume()
 
     print("\n" + "=" * 68)
     print(f"  通过 {PASS} 项，失败 {FAIL} 项")

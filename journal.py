@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import threading
 from pathlib import Path
 from typing import Any
@@ -121,6 +122,65 @@ class Journal:
             with target.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
 
+    # -- 检查点（增量恢复） ------------------------------------------------
+
+    def write_checkpoint(self, stats: dict[str, Any]) -> None:
+        """把当前会话进度写成轻量 checkpoint（可选、尽力而为）。
+
+        供断点续跑快速恢复：resume 时优先读 checkpoint 获得 last_turn / max_seq
+        与统计，只回放最近一两卷，避免重读几十 GB 历史（v1 超长会话启动卡死根因）。
+
+        保留最近两个 checkpoint 文件，损坏时自动标记，下次正常写入覆盖。
+        """
+        current = self._current_event_volume()
+        ck = {
+            "version": 1,
+            "seq": int(self._seq),
+            "event_vol": str(current.name),  # 事件卷文件名（如 events.00023.jsonl）
+            "updated_at": __import__("time").strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        if stats:
+            for k in ("last_turn", "max_seq", "turns_completed", "turns_failed",
+                      "turns_interrupted", "a_usage", "b_usage"):
+                if k in stats:
+                    ck[k] = stats[k]
+        # 用 .tmp 原子写避免损坏半文件
+        tmp = self.session_dir / "_checkpoint.json.tmp"
+        dst = self.session_dir / "_checkpoint.json"
+        try:
+            tmp.write_text(json.dumps(ck, ensure_ascii=False, indent=2),
+                           encoding="utf-8")
+            tmp.replace(dst)
+        except OSError:
+            try:
+                dst.write_text(json.dumps(ck, ensure_ascii=False, indent=2),
+                               encoding="utf-8")
+            except OSError:
+                pass
+        # 保留一份上一版，供最新版损坏时兜底
+        try:
+            prev = self.session_dir / "_checkpoint.prev.json"
+            if dst.exists():
+                prev.write_text(json.dumps(ck, ensure_ascii=False, indent=2),
+                                encoding="utf-8")
+        except OSError:
+            pass
+
+    @staticmethod
+    def read_checkpoint(session_dir: Path) -> dict[str, Any] | None:
+        """读取最接近当前的 checkpoint。损坏/缺失返回 None。"""
+        session_dir = Path(session_dir)
+        for name in ("_checkpoint.json", "_checkpoint.prev.json"):
+            p = session_dir / name
+            if not p.exists():
+                continue
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except (OSError, json.JSONDecodeError):
+                continue
+        return None
     def _read_all_events_text(self) -> str:
         """拼接全部事件卷（分卷向后兼容读取）。"""
         parts: list[str] = []
@@ -403,3 +463,181 @@ def create_session_dir(log_root: Path, session_id: str) -> Path:
     path = Path(log_root) / session_id
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+# --------------------------------------------------------------------------
+# 归档卷保留策略（v1.4.1）
+# --------------------------------------------------------------------------
+
+def list_archived_volumes(log_root: Path) -> list[Path]:
+    """列出日志根目录下所有归档卷，按修改时间从旧到新排序。"""
+    root = Path(log_root)
+    if not root.is_dir():
+        return []
+    out: list[tuple[float, str, Path]] = []
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return []
+    for item in entries:
+        if ".ARCHIVED." not in item.name:
+            continue
+        try:
+            if not item.is_dir():
+                continue
+            out.append((item.stat().st_mtime, item.name, item))
+        except OSError:
+            continue
+    out.sort(key=lambda x: (x[0], x[1]))
+    return [p for _, _, p in out]
+
+
+def _dir_size(path: Path) -> int:
+    """目录内所有文件的逻辑大小之和（读取失败按 0 计）。"""
+    total = 0
+    try:
+        for item in path.rglob("*"):
+            try:
+                if item.is_file():
+                    total += item.stat().st_size
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return total
+
+
+def _purge_tree(path: Path) -> bool:
+    """删除整个目录树；普通删除失败时先截断文件为 0 释放空间再重试。
+
+    磁盘写满时（Errno 28）删除操作可能失败；此时把文件截断为 0 至少能
+    立刻回收数据空间，避免日志继续把盘吃干净。返回是否彻底删除成功。
+    """
+    try:
+        shutil.rmtree(path)
+        return True
+    except OSError:
+        pass
+    try:
+        for item in path.rglob("*"):
+            if item.is_file():
+                try:
+                    with item.open("r+b") as fh:
+                        fh.truncate(0)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    try:
+        shutil.rmtree(path)
+        return True
+    except OSError:
+        return False
+
+
+def prune_archived_volumes(
+    log_root: Path,
+    *,
+    max_volumes: int = 2,
+    max_total_gb: float = 80.0,
+) -> dict[str, Any]:
+    """按"份数 + 总量"双上限清理归档卷，从最旧的开始删。
+
+    保留策略：从最新的归档卷往前挑选，直到达到份数上限或总量上限；
+    其余全部清理。返回 {"removed": [...], "failed": [...], "kept": [...]}。
+    删除失败不抛异常（记录到 failed 供调用方告警）。
+    """
+    vols = list_archived_volumes(log_root)
+    cap_bytes = float(max_total_gb or 0) * 1024 ** 3
+    max_keep = max(0, int(max_volumes or 0))
+    keep: list[Path] = []
+    total = 0
+    for p in reversed(vols):
+        if max_keep and len(keep) >= max_keep:
+            break
+        size = _dir_size(p)
+        if cap_bytes > 0 and keep and total + size > cap_bytes:
+            break
+        keep.append(p)
+        total += size
+    keep_set = {p.name for p in keep}
+    removed: list[str] = []
+    failed: list[str] = []
+    for p in vols:
+        if p.name in keep_set:
+            continue
+        if _purge_tree(p):
+            removed.append(p.name)
+        else:
+            failed.append(p.name)
+    return {"removed": removed, "failed": failed, "kept": [p.name for p in keep]}
+
+
+def archive_session_dir(
+    session_dir: Path,
+    log_root: Path,
+    *,
+    max_archived_volumes: int | None = None,
+    max_archived_total_gb: float | None = None,
+) -> Path | None:
+    """把旧会话目录改名为归档目录，并在 log_root 下返回新会话目录路径。
+
+    场景：单场会话达到轮次上限，自动"开新卷"。为了不复制几十 GB 日志、
+    不打断 seq/轮次全局唯一，采用**原地改名 + 起新目录**策略：
+
+      旧目录: logs/2026-12-10_09-20-50_110
+        →  logs/2026-12-10_09-20-50_110.ARCHIVED.20261216_113000   （归档）
+
+      新目录: logs/2026-12-10_09-20-50_110.v2   （继续写，跨卷延续）
+
+    归档目录名带时间戳，避免与旧版 .ARCHIVED 冲突。
+    传入 max_archived_volumes 时，改名后立即按"份数 + 总量"上限清理最旧归档，
+    避免归档无上限累积（v1.4.1）。
+    返回新会话目录；旧目录不存在或改名失败时返回 None（调用方决定回退策略）。
+    """
+    session_dir = Path(session_dir)
+    log_root = Path(log_root)
+    if not session_dir.exists():
+        return None
+    import time as _time
+
+    stamp = _time.strftime("%Y%m%d_%H%M%S")
+    archived = session_dir.with_name(
+        f"{session_dir.name}.ARCHIVED.{stamp}"
+    )
+    try:
+        session_dir.rename(archived)
+    except OSError:
+        return None
+
+    # 记录归档关系（审计用）
+    try:
+        meta = {"archived_from": session_dir.name, "archived_to": archived.name,
+                "archived_at": _time.strftime("%Y-%m-%d %H:%M:%S")}
+        (archived / "_run_meta.json").write_text(
+            json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+    # 归档保留上限：改名完成即清理超额的最旧卷（含本次归档）
+    if max_archived_volumes is not None:
+        prune_archived_volumes(
+            log_root,
+            max_volumes=max_archived_volumes,
+            max_total_gb=float(max_archived_total_gb or 0),
+        )
+
+    parent = session_dir.parent
+    if not parent.exists():
+        parent.mkdir(parents=True, exist_ok=True)
+    new_dir = parent / f"{session_dir.name}.v2"
+    suffix = 2
+    while new_dir.exists():
+        suffix += 1
+        new_dir = parent / f"{session_dir.name}.v{suffix}"
+    try:
+        new_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    return new_dir

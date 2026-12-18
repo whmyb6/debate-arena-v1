@@ -5,10 +5,49 @@
 """
 
 #: 当前版本号（major.minor.patch）
-__version__ = "1.3.0"
+__version__ = "1.4.1"
 
 #: 变更历史（新版本在前）
 HISTORY: list[tuple[str, str]] = [
+    (
+        "1.4.1",
+        "归档无上限修复 + 禁用开新卷（日志磁盘占用治理）：\n"
+        "  - 新增归档卷保留上限：max_archived_volumes（默认 2 份）与\n"
+        "    max_archived_total_gb（默认 80GB），份数/总量双上限同时生效；\n"
+        "  - journal.prune_archived_volumes() 按时间从旧到新清理，\n"
+        "    journal.list_archived_volumes()/_dir_size() 支撑归档统计；\n"
+        "    删除失败时先把文件截断为 0 释放空间再重试（磁盘满 Errno 28 兜底）；\n"
+        "  - archive_session_dir() 归档改名后立即执行保留清理；\n"
+        "    Orchestrator.start() 启动时按 prune_archives_on_start 清理历史遗留归档；\n"
+        "  - 默认 volume_roll_enabled=False：达到 max_turns_per_session 不再\n"
+        "    开 .v2 新卷，改为记录 volume_roll_disabled 事件并停止本场会话；\n"
+        "    旧跨卷链行为需显式开启 volume_roll_enabled（测试已覆盖）；\n"
+        "  - 修复 2026-12-18 事故根因：28 个归档卷 / 767GB 写满 D 盘、\n"
+        "    每 15~35 分钟滚一卷且无任何清理；\n"
+        "  - 新增 16 项回归断言（配置序列化/份数上限/总量上限/归档内清理/禁用开新卷）。",
+    ),
+    (
+        "1.4.0",
+        "卡死根因治理（稳定性大版本）：\n"
+        "  - 会话轮次上限自动归档：达到上限（默认 20000 轮）自动把旧日志目录\n"
+        "    改名归档并开新卷（.v2）跨卷续跑，_chain.json 记录跨卷基数，\n"
+        "    轮次/seq 全局唯一不重号（config.max_turns_per_session）；\n"
+        "  - 断点续跑懒加载：超长会话只回放最近 N 轮为上下文（默认 120），\n"
+        "    其余仅统计定位，流式逐行读事件卷不拼接大字符串；\n"
+        "  - checkpoint 增量恢复：每 N 轮（默认 100）落盘轻量进度快照，\n"
+        "    重启恢复只读最近一两卷（实测 11ms vs 旧全量扫描 144s/10.7GB），\n"
+        "    真正根治『启动卡死』（config.checkpoint_interval）；\n"
+        "  - GUI 历史预览只读尾部 + 「加载全文」按钮（后台异步读取）；\n"
+        "    对话区 QTextDocument 限高（2000 块）防无限膨胀；\n"
+        "  - 网关健康探活：连续连接失败发出 gateway_status 事件，\n"
+        "    GUI 在连续 3 次失败时明确提示（不自动暂停，保持 v1.3.0 约定）；\n"
+        "  - 重试退避封顶可配置：指数退避 1,2,4,8,16…默认封顶 30s\n"
+        "    （config.retry_backoff_max），防网关长期不可用时的重试风暴；\n"
+        "  - Windows 优雅关机钩子：收到 WM_QUERYENDSESSION/ENDSESSION 时\n"
+        "    限时（≤2s）停止编排线程并保存状态，缩短关机时进程延迟退出；\n"
+        "  - 新增 checkpoint/_chain.json 审计；shutdown_hook.py 模块；\n"
+        "  - 测试配套：新增 36 项断言（归档跨卷/懒加载/退避/探活/checkpoint）。",
+    ),
     (
         "1.3.0",
         "界面显示日期时间 + 取消自动暂停：\n"

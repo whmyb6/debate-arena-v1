@@ -1,0 +1,47 @@
+v1.4.1 — 归档无上限修复 + 默认禁用开新卷
+
+问题背景
+--------
+2026-12-18，D 盘被写满（912GB / 可用 0 字节），根因是 v1.4.0 的
+「会话轮次上限自动归档」只归档、不清理：
+  - 每满 max_turns_per_session=20000 轮就把旧日志目录改名为
+    *.ARCHIVED.<时间戳> 并新建 .v2 卷，目录名逐次叠加 .v2.v2...；
+  - 12-17 22:56 起每 15~35 分钟滚一卷，单卷 16.5~39GB，
+    到 12-18 11:50 累计 28 卷 / 767GB / 736348 个文件；
+  - 归档没有保留数量或总大小上限，最终把磁盘写到 Errno 28，
+    连带 8087 网关日志写入失败（Internal Server Error）。
+
+本次修复
+--------
+1. 归档卷保留上限（份数 + 总量双保险）
+   - 新增 config：max_archived_volumes（默认 2）、max_archived_total_gb（默认 80GB）、
+     prune_archives_on_start（默认 True）。
+   - journal.list_archived_volumes() 按时间列出归档卷；
+     journal.prune_archived_volumes() 从最旧往新清理超额卷；
+   - 删除失败（磁盘满/权限）时先把文件截断为 0 字节释放数据空间再重试，
+     避免"删不动就继续涨"的死循环；
+   - archive_session_dir() 归档改名后立即执行保留清理；
+     Orchestrator.start() 启动时也会清理历史遗留归档。
+
+2. 别开新卷
+   - 新增 config：volume_roll_enabled，默认 False。
+   - 达到 max_turns_per_session 时不再创建 .v2 新卷，改为记录
+     volume_roll_disabled 事件并结束本场会话；
+   - 需要 v1.4.0 的跨卷续跑链时，显式设置 volume_roll_enabled=True 开启。
+
+兼容性
+------
+  - 旧 config.json 缺少新字段时自动采用上述默认值，无需改配置即可生效；
+  - 升级后首次启动会按保留上限清理历史遗留归档卷（默认保留最新 2 份 / 80GB）。
+
+验证
+----
+  - tests/test_core.py：230 项断言全部通过（新增 16 项）；
+  - 覆盖：配置序列化、份数上限、总量上限、归档函数内清理、
+    禁用开新卷端到端、旧跨卷链行为（显式开启后仍通过）。
+  - PyInstaller 6.22.3 onedir 打包，CArchiveReader 校验归档与 PYZ 模块，
+    内嵌 version 模块确认为 1.4.1。
+
+产物
+----
+  - debate-arena-v1_win64_v1.4.1.zip：Windows 64 位可执行程序（onedir，含 _internal）。

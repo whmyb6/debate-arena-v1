@@ -101,6 +101,8 @@ class SpeakerConfig:
     timeout: float = 180.0
     #: 附加请求头，形如 {"X-Foo": "bar"}，用于特殊网关
     extra_headers: dict[str, str] = field(default_factory=dict)
+    #: 重试退避封顶秒数（指数退避 1,2,4,... 不超过该值）；从 SessionConfig 透传
+    retry_backoff_max: float = 30.0
 
     # -- 派生 --------------------------------------------------------------
 
@@ -165,6 +167,31 @@ class SessionConfig:
     max_retries: int = 3
     #: 是否保存原始响应全文到日志
     log_raw_response: bool = True
+    #: 单场会话的轮次上限；达到后按 volume_roll_enabled 决定归档开新卷或停止。
+    #: 0 表示不限制（保持旧行为）。默认 20000，避免单目录无限膨胀。
+    max_turns_per_session: int = 20000
+    #: 归档日志卷保留上限（份数）；超出时从最旧的开始删除。0 = 不保留归档卷。
+    #: 防止 v1.4.0 的"只归档不清理"把磁盘写满（曾累积 28 卷 / 767GB）。
+    max_archived_volumes: int = 2
+    #: 归档日志卷总量上限（GB）；与份数上限同时生效。0 = 不限制。
+    max_archived_total_gb: float = 80.0
+    #: 达到轮次上限时是否自动归档并开新卷（.v2 跨卷续跑）。
+    #: 默认 False：到达上限即停止会话，不再产生新卷。
+    volume_roll_enabled: bool = False
+    #: 启动时是否按保留上限清理历史归档卷（对已存在的旧归档同样生效）。
+    prune_archives_on_start: bool = True
+    #: 单卷事件日志体积上限（MB）；0 表示不分卷（旧行为）。
+    max_event_volume_mb: float = 64.0
+    #: 单次调用重试退避的封顶秒数（指数退避 1,2,4,... 不超过该值）。
+    #: 防止网关持续不可用时无限退避拖死系统。
+    retry_backoff_max: float = 30.0
+    #: 断点续跑时回放为上下文历史的最近轮数。
+    #: 超长会话（数万轮）只回放最近 N 轮，避免启动时内存/IO 爆炸；
+    #: 其余仅做统计与轮次定位。0 表示回放全部（旧行为，测试用）。
+    resume_replay_turns: int = 120
+    #: checkpoint 落盘间隔（轮）：每 N 轮写一次轻量进度快照，
+    #: 供断点续跑做增量恢复（避免重读几十 GB 历史）。0 表示关闭。
+    checkpoint_interval: int = 100
 
     def to_dict(self, *, mask: bool = True) -> dict[str, Any]:
         return {
@@ -178,6 +205,15 @@ class SessionConfig:
             "stop_mode": self.stop_mode.value,
             "max_retries": self.max_retries,
             "log_raw_response": self.log_raw_response,
+            "max_turns_per_session": self.max_turns_per_session,
+            "max_archived_volumes": self.max_archived_volumes,
+            "max_archived_total_gb": self.max_archived_total_gb,
+            "volume_roll_enabled": self.volume_roll_enabled,
+            "prune_archives_on_start": self.prune_archives_on_start,
+            "max_event_volume_mb": self.max_event_volume_mb,
+            "retry_backoff_max": self.retry_backoff_max,
+            "resume_replay_turns": self.resume_replay_turns,
+            "checkpoint_interval": self.checkpoint_interval,
         }
 
     @classmethod
@@ -200,6 +236,33 @@ class SessionConfig:
             pass
         cfg.max_retries = int(data.get("max_retries", cfg.max_retries))
         cfg.log_raw_response = bool(data.get("log_raw_response", True))
+        cfg.max_turns_per_session = int(
+            data.get("max_turns_per_session", cfg.max_turns_per_session)
+        )
+        cfg.max_archived_volumes = max(0, int(
+            data.get("max_archived_volumes", cfg.max_archived_volumes)
+        ))
+        cfg.max_archived_total_gb = max(0.0, float(
+            data.get("max_archived_total_gb", cfg.max_archived_total_gb)
+        ))
+        cfg.volume_roll_enabled = bool(
+            data.get("volume_roll_enabled", cfg.volume_roll_enabled)
+        )
+        cfg.prune_archives_on_start = bool(
+            data.get("prune_archives_on_start", cfg.prune_archives_on_start)
+        )
+        cfg.max_event_volume_mb = float(
+            data.get("max_event_volume_mb", cfg.max_event_volume_mb)
+        )
+        cfg.retry_backoff_max = float(
+            data.get("retry_backoff_max", cfg.retry_backoff_max)
+        )
+        cfg.resume_replay_turns = int(
+            data.get("resume_replay_turns", cfg.resume_replay_turns)
+        )
+        cfg.checkpoint_interval = int(
+            data.get("checkpoint_interval", cfg.checkpoint_interval)
+        )
         return cfg
 
     def get_speaker(self, speaker: Speaker) -> SpeakerConfig:
