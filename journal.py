@@ -573,6 +573,29 @@ def prune_archived_volumes(
     return {"removed": removed, "failed": failed, "kept": [p.name for p in keep]}
 
 
+def base_session_name(name: str) -> str:
+    """剥离会话名上的 .vN / .ARCHIVED.<时间戳> 后缀，得到纯净的基础会话名。
+
+    v1.4.2 修复：旧实现每次归档都基于"当前名字（已含 .ARCHIVED 或 .vN）"再拼
+    '.v2'，导致 2026-12-18 事故出现 .v2.v2.v2… 无限叠加（28 层 / 767GB）。
+    新实现始终回到同一个基础名再递增版本，绝不叠后缀。
+
+    示例：
+      2026-12-16_20-41-05_727                     -> 2026-12-16_20-41-05_727
+      2026-12-16_20-41-05_727.v2                  -> 2026-12-16_20-41-05_727
+      2026-12-16_20-41-05_727.v2.v2.v2            -> 2026-12-16_20-41-05_727
+      2026-12-16_20-41-05_727.ARCHIVED.20261218_021134 -> 2026-12-16_20-41-05_727
+      2026-12-16_20-41-05_727.v2.ARCHIVED.20261218_021134 -> 2026-12-16_20-41-05_727
+    """
+    import re as _re
+
+    # 先剥掉所有 .ARCHIVED.<时间戳> 段（可能出现在任意位置）
+    base = _re.sub(r"\.ARCHIVED\.\d+_\d+", "", name)
+    # 再剥掉所有 .v<数字> 段
+    base = _re.sub(r"\.v\d+", "", base)
+    return base
+
+
 def archive_session_dir(
     session_dir: Path,
     log_root: Path,
@@ -594,6 +617,10 @@ def archive_session_dir(
     传入 max_archived_volumes 时，改名后立即按"份数 + 总量"上限清理最旧归档，
     避免归档无上限累积（v1.4.1）。
     返回新会话目录；旧目录不存在或改名失败时返回 None（调用方决定回退策略）。
+
+    v1.4.2：新卷名统一基于 base_session_name() 纯净基础名递增（base.v2、base.v3…），
+    即使当前名字已叠了 .v2/.ARCHIVED 后缀也不会再叠加，从根上杜绝
+    ".v2.v2.v2…" 无限增长（2026-12-18 事故：28 层 / 767GB 写满 D 盘）。
     """
     session_dir = Path(session_dir)
     log_root = Path(log_root)
@@ -631,11 +658,20 @@ def archive_session_dir(
     parent = session_dir.parent
     if not parent.exists():
         parent.mkdir(parents=True, exist_ok=True)
-    new_dir = parent / f"{session_dir.name}.v2"
-    suffix = 2
-    while new_dir.exists():
-        suffix += 1
-        new_dir = parent / f"{session_dir.name}.v{suffix}"
+    # v1.4.2：基于纯净基础名规划新卷（base.v2 / base.v3 / …），绝不叠加后缀。
+    # 关键：不能从 .v2 起逐个探测 exists()——因为"base.v2"作为当前活动目录刚被
+    # 改名成 base.v2.ARCHIVED，探测会让它以为 v2 空闲而重复创建。
+    # 正确做法：扫描 root 下所有 base.vN（活动+归档基础名一致），取最大 N+1。
+    base = base_session_name(session_dir.name)
+    next_ver = 2
+    try:
+        for item in parent.iterdir():
+            m = re.match(rf"^{re.escape(base)}\.v(\d+)(?:\.|$)", item.name)
+            if m:
+                next_ver = max(next_ver, int(m.group(1)) + 1)
+    except OSError:
+        pass
+    new_dir = parent / f"{base}.v{next_ver}"
     try:
         new_dir.mkdir(parents=True, exist_ok=True)
     except OSError:

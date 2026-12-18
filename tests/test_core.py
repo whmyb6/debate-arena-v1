@@ -1180,7 +1180,12 @@ def test_archive_retention_and_no_new_volume() -> None:
         new = archive_session_dir(
             old, root, max_archived_volumes=2, max_archived_total_gb=0
         )
-        check("带保留参数的归档仍返回新卷", new is not None and new.name.endswith(".v2"))
+        # base.v2 已被 2 个预置归档占用，新卷应取 v3（且不叠加后缀）
+        check("带保留参数的归档返回递增新卷",
+              new is not None and new.name.endswith(".v3"), str(new))
+        check("新卷名不叠加 .ARCHIVED/.vN 后缀",
+              new is not None and ".ARCHIVED." not in new.name
+              and new.name.count(".v") == 1, str(new))
         check("归档后仅剩 2 个归档卷", len(list_archived_volumes(root)) == 2,
               str([p.name for p in list_archived_volumes(root)]))
 
@@ -1213,6 +1218,71 @@ def test_archive_retention_and_no_new_volume() -> None:
         check("达到轮次上限后停止", orch._stop_event.is_set())
 
 
+def test_archive_name_no_stack_v2() -> None:
+    """[21] v1.4.2：归档/新卷命名不再叠加 .v2（2026-12-18 事故回归）。
+
+    事故：同一会话连续归档 28 次，目录名 .v2.v2.v2… 叠了 28 层、累积 767GB
+    写满 D 盘。根因是 archive_session_dir 每次基于"已含后缀的当前名"拼 '.v2'。
+    本测试构造同样场景，验证新实现始终回到纯净基础名。
+    """
+    import re
+    from journal import archive_session_dir, base_session_name
+
+    # 21.1 base_session_name 剥离各种后缀
+    cases = {
+        "2026-12-16_20-41-05_727": "2026-12-16_20-41-05_727",
+        "2026-12-16_20-41-05_727.v2": "2026-12-16_20-41-05_727",
+        "2026-12-16_20-41-05_727.v2.v2.v2": "2026-12-16_20-41-05_727",
+        "2026-12-16_20-41-05_727.ARCHIVED.20261218_021134": "2026-12-16_20-41-05_727",
+        "2026-12-16_20-41-05_727.v2.ARCHIVED.20261218_021134": "2026-12-16_20-41-05_727",
+        "2026-12-16_20-41-05_727.v2.v2.v2.ARCHIVED.20261218_055041": "2026-12-16_20-41-05_727",
+    }
+    for name, expect in cases.items():
+        check(f"base_session_name 剥离后缀: {name[:48]}",
+              base_session_name(name) == expect,
+              f"{base_session_name(name)} != {expect}")
+
+    # 21.2 连续多次归档：名字不叠加，始终 base.v2 / base.v3…
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cur = root / "2026-12-16_20-41-05_727"
+        cur.mkdir()
+        seen: list[str] = []
+        for _ in range(6):  # 模拟 6 次归档（旧版会叠 6 层 .v2）
+            new = archive_session_dir(cur, root)
+            check("连续归档返回新卷", new is not None, "new is None")
+            if new is None:
+                break
+            seen.append(new.name)
+            # 下一次迭代：当前活动目录是刚生成的新卷
+            cur = new
+        check("所有新卷名均基于纯净基础名（不叠加 .v2）",
+              all(n.count(".v2") <= 1 and n.count(".ARCHIVED.") == 0 for n in seen),
+              str(seen))
+        check("新卷版本递增 base.v2→base.v7",
+              seen == [f"2026-12-16_20-41-05_727.v{i}" for i in range(2, 8)],
+              str(seen))
+        # 归档目录始终存在（每次改名产生一个）
+        n_arch = len(list(root.glob("*.ARCHIVED.*")))
+        check("6 次归档产生 6 个归档目录", n_arch == 6, str(n_arch))
+
+    # 21.3 直接对"已叠 28 层 .v2 的事故目录"做归档：新卷回到 base.v2
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        broken = root / ("2026-12-16_20-41-05_727" + ".v2" * 28)
+        broken.mkdir()
+        (broken / "events.jsonl").write_text("x", encoding="utf-8")
+        new = archive_session_dir(broken, root)
+        check("事故目录归档返回新卷", new is not None)
+        if new is not None:
+            check("事故目录新卷名不再叠加 .v2（回退到 base.v3）",
+                  new.name == "2026-12-16_20-41-05_727.v3", new.name)
+        arch = list(root.glob("*.ARCHIVED.*"))
+        check("事故目录归档产生 1 个归档",
+              len(arch) == 1 and ".v2" * 28 in arch[0].name,
+              str([a.name for a in arch]))
+
+
 # --------------------------------------------------------------------------
 
 def main() -> int:
@@ -1241,6 +1311,7 @@ def main() -> int:
     test_gateway_status_event()
     test_checkpoint_fast_resume()
     test_archive_retention_and_no_new_volume()
+    test_archive_name_no_stack_v2()
 
     print("\n" + "=" * 68)
     print(f"  通过 {PASS} 项，失败 {FAIL} 项")
