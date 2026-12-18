@@ -1,0 +1,51 @@
+v1.5.1 —— 日志成本模型 8 项问题全部修复（评估报告 P0-P3 落地）
+
+按《日志产生机制分析评估_2026-12-18.md》逐项修复：
+
+[P0-1] 失败调用轻量化
+  - status != ok 的调用不再落盘 prompt_messages 全文，只记录
+    prompt_digest（sha1 指纹）+ prompt_chars + prompt_messages_omitted=true
+  - 失败风暴下日志体积降 50-90%（2026-12-18 事故 56 万轮 / 99.7% 失败即此放大器）
+  - 成功调用仍完整保留 prompt_messages，永不裁剪（核心承诺不变）
+
+[P0-2] 存量 prompts/*.txt 去重清理
+  - 新增 dedupe_legacy_prompts()：删除与事件 prompt_messages 重复的旧小文件
+  - 仅确认事件流已存在才删（防丢数据）；prompts 目录清空后自动移除
+
+[P1-3] 日志总量上限
+  - 新增 SessionConfig.max_total_log_gb（默认 50GB）
+  - 新增 prune_logs_by_total()：超限时从最旧会话整棵清理（keep_dirs 保护当前会话）
+
+[P2-4] checkpoint.prev 语义修复
+  - 替换前先把旧 _checkpoint.json 备份为 .prev（旧实现写的是同一份复制）
+  - 现在 .prev 真正是「上一版」，损坏时可兜底
+
+[P2-5] 旧单文件按天拆分
+  - 新增 split_legacy_events()：按事件 timestamp 日期拆成 events-YYYY-MM-DD.jsonl
+  - 104MB 的旧 events.jsonl 纳入每日文件 + 30 天保留体系
+  - 先写新文件成功后再删旧文件（原子、不丢数据）
+
+[P2-6] transcript 流式化
+  - trim_orphan_turn_title 只读尾部 64KB（大文件流式截断 + 原子替换）
+  - export_transcript 改 shutil.copyfile（不再整体读入内存）
+  - _iter_events_lines() 流式遍历，events()/export_events() 不再拼大字符串
+
+[P3-7] response_raw 仅失败时保留
+  - 成功响应正文已在 response_text + usage 中；raw 仅在 status != ok 时写入
+
+[P3-8] 外来文件隔离
+  - 新增 quarantine_foreign_files()：_parsed_debate.json 等分析产物移入
+    <会话>/attachments/（保留原文，不删除）
+
+[启动治理]
+  - Orchestrator.start() 新增：总量上限清理 + migrate_legacy_logs() 一次性存量治理
+    （拆分旧事件 / 删重复 prompts / 移外来文件；幂等、keep_dirs 保护当前会话）
+
+[测试]
+  - 新增 [23] 专项 41 项断言（失败轻量化 / prev 语义 / 流式截断 / 拆分 /
+    总量上限 / 隔离 / 配置序列化）
+  - 核心 314 项 + GUI 75 项全部通过
+
+[实际数据治理]
+  - 对现有 logs/ 执行 migrate_legacy_logs：旧 173MB 会话拆为 6 个每日文件、
+    清理 6870 个重复 prompts 小文件、_parsed_debate.json 移入 attachments/

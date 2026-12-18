@@ -31,7 +31,9 @@ from context import ConversationContext
 from journal import (
     Journal,
     create_session_dir,
+    migrate_legacy_logs,
     prune_archived_volumes,
+    prune_logs_by_total,
     prune_old_logs,
 )
 from llm_client import LlmClient
@@ -521,6 +523,43 @@ class Orchestrator:
                     })
         except Exception as exc:
             self._emit("log", {"message": f"日志保留清理异常：{exc}", "level": "error"})
+        # v1.5.1：日志总量上限（GB）——超过时从最旧的会话开始清理。
+        try:
+            max_gb = float(getattr(self.config, "max_total_log_gb", 0) or 0)
+            if max_gb > 0:
+                over = prune_logs_by_total(
+                    self.log_root, max_total_gb=max_gb,
+                    keep_dirs={self.session_dir.name},
+                )
+                if over["removed_dirs"]:
+                    self._emit("log", {
+                        "message": (
+                            f"日志总量超限（>{max_gb}GB："
+                            f"{over['total_before_gb']:.1f}GB→{over['total_after_gb']:.1f}GB），"
+                            f"已清理最旧会话 {len(over['removed_dirs'])} 个。"
+                        ),
+                        "level": "warning" if over["failed"] else "info",
+                    })
+        except Exception as exc:
+            self._emit("log", {"message": f"日志总量清理异常：{exc}", "level": "error"})
+        # v1.5.1：历史会话一次性存量治理（幂等）——旧单文件按天拆分、
+        # 删除与事件重复的 prompts/*.txt 小文件、外来文件移入 attachments/。
+        try:
+            mig = migrate_legacy_logs(
+                self.log_root, keep_dirs={self.session_dir.name}
+            )
+            if mig["split"] or mig["prompts_removed"] or mig["moved"]:
+                self._emit("log", {
+                    "message": (
+                        "历史日志治理：拆分旧事件文件 "
+                        f"{len(mig['split'])} 个会话、删除重复 prompts 小文件 "
+                        f"{sum(mig['prompts_removed'].values())} 个、"
+                        f"移出外来文件 {sum(len(v) for v in mig['moved'].values())} 个。"
+                    ),
+                    "level": "info",
+                })
+        except Exception as exc:
+            self._emit("log", {"message": f"历史日志治理异常：{exc}", "level": "error"})
         self._stop_event.clear()
         self._immediate_event.clear()
         self._pause_event.clear()
@@ -1089,7 +1128,13 @@ class Orchestrator:
             },
             prompt_messages=[m.to_dict() for m in messages],
             response_text=result.text,
-            response_raw=result.raw if self.config.log_raw_response else None,
+            # v1.5.1：response_raw 仅在失败/异常时保留（成功响应正文已在
+            # response_text+usage 中，raw 多占 ~1.7KB/调用；评估报告 P3-7）
+            response_raw=(
+                result.raw
+                if (self.config.log_raw_response and not result.ok)
+                else None
+            ),
             latency_ms=result.latency_ms,
             usage=usage,
             status="ok" if result.ok else "error",

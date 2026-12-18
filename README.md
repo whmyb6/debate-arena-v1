@@ -168,6 +168,11 @@ logs/<会话id>/
 > `prune_old_logs()` 会清理超过 `log_retention_days`（默认 30 天）的过期会话目录、
 > 归档目录与每日事件文件；当前正在使用的会话永不删除（`keep_dirs` 保护）。
 > 旧的 `events.jsonl` / `events.NNNNN.jsonl` 布局仍可被读取与续跑（完全兼容）。
+>
+> **成本模型优化（v1.5.1）**：失败调用轻量化（`status != ok` 时只记
+> `prompt_digest`/`prompt_chars`，不再重复存提示词全文）；`response_raw` 仅失败时
+> 保留；新增 `max_total_log_gb`（默认 50GB）总量上限；启动时 `migrate_legacy_logs()`
+> 自动拆分旧单文件事件、清理重复 prompts 小文件、把外来文件移入 `attachments/`。
 
 ### 5.1 完整提示词
 
@@ -359,6 +364,8 @@ logs/<会话id>/
 **Q：日志占空间**
 v1.5.0 起每日只生成一个事件文件 `events-YYYY-MM-DD.jsonl`，且启动时自动清理
 超过 30 天的旧日志（`log_retention_days`，可在 `config.json` 调整）。
+v1.5.1 起再叠加：失败调用轻量化（不再重复存提示词全文）、
+日志总量上限 `max_total_log_gb`（默认 50GB，超限自动清理最旧会话）。
 若仍需进一步节省空间，可在「运行设置」关闭「保存原始响应全文」。
 
 ---

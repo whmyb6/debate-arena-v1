@@ -30,7 +30,7 @@ BRANCH = "main"
 UA = "debate-arena-v1-release"
 
 #: 额外纳入发布的文件（不在 git 跟踪里的发布脚本/说明）
-EXTRA = ["github_release_push.py", "MSG_v141.txt", "MSG_v142.txt", "MSG_v150.txt"]
+EXTRA = ["github_release_push.py", "MSG_v141.txt", "MSG_v142.txt", "MSG_v150.txt", "MSG_v151.txt"]
 
 
 def _token() -> str:

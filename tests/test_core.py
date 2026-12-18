@@ -690,8 +690,19 @@ def test_orchestrator_failure_continues() -> None:
         events = orch.journal.events()
         err = [e for e in events if e.get("status") == "error"]
         check("失败调用有错误留痕", len(err) >= 1)
-        check("失败调用仍保留完整提示词",
-              all(e.get("prompt_messages") for e in err))
+        # v1.5.1：失败调用轻量化——不再重复存完整 prompt_messages 全文，
+        # 只留 prompt_digest（sha1）与 prompt_chars 供审计比对。
+        check("失败调用不再存 prompt_messages 全文（轻量化）",
+              all("prompt_messages" not in e for e in err))
+        check("失败调用保留 prompt_digest 摘要指纹",
+              all(e.get("prompt_digest") and len(e["prompt_digest"]) == 40 for e in err))
+        check("失败调用记录 prompt_chars 字符数",
+              all(e.get("prompt_chars", 0) > 0 for e in err))
+        check("失败调用标记 prompt_messages_omitted",
+              all(e.get("prompt_messages_omitted") is True for e in err))
+        check("成功调用不再写 response_raw（仅失败时保留）",
+              all("response_raw" not in e for e in events
+                  if e.get("status") == "ok"))
 
 
 def test_no_stall_autopause() -> None:
@@ -1425,6 +1436,201 @@ def test_daily_log_file_and_retention() -> None:
               str(r.ctx.total_turns))
 
 
+def test_log_cost_fusions_v151() -> None:
+    """[23] v1.5.1：评估报告 8 项问题全部修复的回归测试。
+
+    覆盖：失败调用轻量化(P0-1)、response_raw 仅失败保留(P3-7)、
+    checkpoint.prev 真上一版(P2-4)、旧单文件按天拆分(P2-5)、
+    总量上限清理(P1-3)、transcript 流式读取(P2-6)、
+    旧 prompts 去重清理(P0-2)、外来文件隔离(P3-8)。
+    """
+    from journal import (
+        Journal,
+        dedupe_legacy_prompts,
+        migrate_legacy_logs,
+        prune_logs_by_total,
+        quarantine_foreign_files,
+        split_legacy_events,
+    )
+    from models import LlmCallRecord as _Rec
+
+    print("\n[23] v1.5.1：日志成本模型 8 项修复")
+
+    # 23.1 失败调用轻量化：不存 prompt_messages，只存 digest/chars
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = SessionConfig(topic="轻量化测试")
+        sdir = create_session_dir(Path(tmp), "2026-12-18_11-00-00_000")
+        jr = Journal(sdir, cfg)
+        big_prompt = "很长的提示词" * 2000  # ~14000 字符
+        jr.log_call(_Rec(
+            seq=jr.next_seq(), turn=1, speaker="A",
+            endpoint="https://x/v1/chat/completions", model="m",
+            params={}, prompt_messages=[{"role": "user", "content": big_prompt}],
+            response_text="", status="error", error="503 upstream",
+            response_raw={"error": {"message": "503"}},
+        ))
+        ev = jr.events()[0]
+        check("失败调用不含 prompt_messages 全文", "prompt_messages" not in ev)
+        check("失败调用 prompt_messages_omitted=True", ev.get("prompt_messages_omitted") is True)
+        check("失败调用有 prompt_digest（40位sha1）",
+              isinstance(ev.get("prompt_digest"), str) and len(ev["prompt_digest"]) == 40)
+        check("失败调用 prompt_chars 记录原字符数",
+              ev.get("prompt_chars") == len(big_prompt), str(ev.get("prompt_chars")))
+        check("失败调用保留 response_raw", "response_raw" in ev)
+        # 同样提示词走成功：完整 prompt_messages 保留 + 不写 response_raw
+        jr.log_call(_Rec(
+            seq=jr.next_seq(), turn=2, speaker="B",
+            endpoint="https://y/v1/chat/completions", model="m",
+            params={}, prompt_messages=[{"role": "user", "content": big_prompt}],
+            response_text="ok", status="ok", response_raw={"choices": []},
+        ))
+        ev2 = jr.events()[1]
+        check("成功调用保留完整 prompt_messages",
+              ev2.get("prompt_messages", [{}])[0].get("content") == big_prompt)
+        check("成功调用不写 response_raw", "response_raw" not in ev2)
+        # 体积对比：失败事件应显著小于成功事件
+        lines = jr.current_event_file().read_text(encoding="utf-8").splitlines()
+        check("失败事件行远小于成功事件行",
+              len(lines[0]) < len(lines[1]) / 3, f"{len(lines[0])} vs {len(lines[1])}")
+
+    # 23.2 checkpoint.prev 必须是上一版而非同一份
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = SessionConfig(topic="ck")
+        sdir = create_session_dir(Path(tmp), "2026-12-18_11-03-00_000")
+        jr = Journal(sdir, cfg)
+        jr.write_checkpoint({"last_turn": 100, "max_seq": 200})
+        jr.write_checkpoint({"last_turn": 200, "max_seq": 400})
+        cur = json.loads((sdir / "_checkpoint.json").read_text(encoding="utf-8"))
+        prev = json.loads((sdir / "_checkpoint.prev.json").read_text(encoding="utf-8"))
+        check("checkpoint 当前版 last_turn=200", cur.get("last_turn") == 200)
+        check("checkpoint.prev 是上一版 last_turn=100",
+              prev.get("last_turn") == 100, str(prev.get("last_turn")))
+        check("checkpoint.prev 与当前版不同", cur != prev)
+
+    # 23.3 transcript 流式读取：大文件尾部含孤儿标题也能检测并截断
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = SessionConfig(topic="流式")
+        sdir = create_session_dir(Path(tmp), "2026-12-18_11-04-00_000")
+        jr = Journal(sdir, cfg)
+        # 构造 200KB 的对话稿，尾部带孤立标题
+        big = "## 第 1 轮\n\n" + ("x" * 200) + "\n" * 5
+        body = (big * 500).rstrip() + "\n\n## 第 99 轮\n"
+        (sdir / "transcript.md").write_text(body, encoding="utf-8")
+        check("大 transcript 尾部孤儿标题被识别",
+              jr.orphan_turn_title(jr._read_tail()) == 99)
+        got = jr.trim_orphan_turn_title()
+        check("大 transcript 孤儿标题被截断并返回 99", got == 99, str(got))
+        after = (sdir / "transcript.md").read_text(encoding="utf-8")
+        check("截断后不含第 99 轮标题", "## 第 99 轮" not in after)
+        check("截断后仍保留第 1 轮", "## 第 1 轮" in after)
+        check("截断后文件以换行结尾", after.endswith("\n"))
+        # 小文件路径同样可用
+        (sdir / "transcript.md").write_text("## 第 1 轮\nabc\n## 第 2 轮\n", encoding="utf-8")
+        check("小 transcript 孤儿标题检测", jr.trim_orphan_turn_title() == 2)
+        check("小 transcript 截断后无孤儿", "## 第 2 轮" not in (sdir / "transcript.md").read_text(encoding="utf-8"))
+
+    # 23.4 旧单文件 events.jsonl 按天拆分 + 兼容读取
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        sdir = create_session_dir(root, "2026-12-18_11-05-00_000")
+        lines = [
+            json.dumps({"type": "session_start", "topic": "t"}, ensure_ascii=False),
+            json.dumps({"type": "llm_call", "seq": 1, "turn": 1, "speaker": "A",
+                        "timestamp": "2026-12-10T10:00:00", "status": "ok"}, ensure_ascii=False),
+            json.dumps({"type": "llm_call", "seq": 2, "turn": 1, "speaker": "B",
+                        "timestamp": "2026-12-11T10:00:00", "status": "ok"}, ensure_ascii=False),
+        ]
+        (sdir / "events.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        n = split_legacy_events(sdir)
+        check("按天拆出 2 个每日文件", n == 2, str(n))
+        check("events-2026-12-10.jsonl 已生成", (sdir / "events-2026-12-10.jsonl").exists())
+        check("events-2026-12-11.jsonl 已生成", (sdir / "events-2026-12-11.jsonl").exists())
+        check("旧 events.jsonl 已删除", not (sdir / "events.jsonl").exists())
+        evs = Journal(sdir, SessionConfig()).events()
+        check("拆分后可读回 3 条事件", len(evs) == 3, str(len(evs)))
+        check("session_start 归入首个日期文件",
+              '"session_start"' in (sdir / "events-2026-12-10.jsonl").read_text(encoding="utf-8"))
+        check("重复调用幂等（返回 0）", split_legacy_events(sdir) == 0)
+
+    # 23.5 旧 prompts/*.txt 去重清理（需已有事件流）
+    with tempfile.TemporaryDirectory() as tmp:
+        sdir = create_session_dir(Path(tmp), "2026-12-18_11-06-00_000")
+        (sdir / "events.jsonl").write_text(
+            json.dumps({"type": "llm_call", "seq": 1, "turn": 1, "speaker": "A",
+                        "timestamp": "2026-12-10T10:00:00", "status": "ok",
+                        "prompt_messages": [{"role": "user", "content": "q"}]}) + "\n",
+            encoding="utf-8",
+        )
+        pdir = sdir / "prompts"
+        pdir.mkdir()
+        for i in range(5):
+            (pdir / f"{i+1:04d}_A_prompt.txt").write_text("prompt", encoding="utf-8")
+        n = dedupe_legacy_prompts(sdir)
+        check("删除 5 个重复 prompts 小文件", n == 5, str(n))
+        check("prompts 目录已清空删除", not pdir.exists())
+        # 没有事件流时不删（避免丢数据）
+        sdir2 = create_session_dir(Path(tmp), "2026-12-18_11-07-00_000")
+        pdir2 = sdir2 / "prompts"
+        pdir2.mkdir()
+        (pdir2 / "0001_A_prompt.txt").write_text("prompt", encoding="utf-8")
+        check("无事件流时 prompts 不删除（防丢数据）", dedupe_legacy_prompts(sdir2) == 0)
+
+    # 23.6 外来文件隔离（_parsed_debate.json 移入 attachments/）
+    with tempfile.TemporaryDirectory() as tmp:
+        sdir = create_session_dir(Path(tmp), "2026-12-18_11-08-00_000")
+        (sdir / "_parsed_debate.json").write_text("{}", encoding="utf-8")
+        (sdir / "session.json").write_text("{}", encoding="utf-8")
+        moved = quarantine_foreign_files(sdir)
+        check("外来文件被识别并移出", moved == ["_parsed_debate.json"], str(moved))
+        check("外来文件已移入 attachments/",
+              (sdir / "attachments" / "_parsed_debate.json").exists())
+
+    # 23.7 总量上限清理（模拟小上限）
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for i, day in enumerate(["2026-11-01", "2026-11-02", "2026-11-03"]):
+            d = root / f"{day}_10-00-00_000"
+            d.mkdir()
+            (d / "events-2026-11-01.jsonl").write_bytes(b"x" * 2_000_000)  # 2MB each
+        keep = root / "2026-11-03_10-00-00_000"
+        # 上限设为 3MB：3 个 2MB 会话中应删最旧的直到 <=3MB
+        res = prune_logs_by_total(root, max_total_gb=3 * 1024 * 1024 / 1024 ** 3,
+                                  keep_dirs={keep.name})
+        check("超总量时清理最旧会话", res["removed_dirs"] == ["2026-11-01_10-00-00_000"],
+              str(res["removed_dirs"]))
+        check("keep_dirs 会话保留", keep.exists())
+        check("清理后总量低于上限",
+              res["total_after_gb"] <= res["total_before_gb"])
+        check("未超总量时不删",
+              prune_logs_by_total(root, max_total_gb=100)["removed_dirs"] == [])
+
+    # 23.8 migrate_legacy_logs 端到端
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        sdir = create_session_dir(root, "2026-11-27_14-03-12_980")
+        (sdir / "events.jsonl").write_text(
+            json.dumps({"type": "llm_call", "seq": 1, "turn": 1, "speaker": "A",
+                        "timestamp": "2026-11-27T14:03:21", "status": "ok",
+                        "prompt_messages": [{"role": "user", "content": "q"}]}) + "\n",
+            encoding="utf-8",
+        )
+        (sdir / "_parsed_debate.json").write_text("{}", encoding="utf-8")
+        (sdir / "prompts").mkdir()
+        (sdir / "prompts" / "0001_A_prompt.txt").write_text("p", encoding="utf-8")
+        res = migrate_legacy_logs(root)
+        check("migrate 拆分旧事件", res["split"].get(sdir.name) == 1, str(res["split"]))
+        check("migrate 删除旧 prompts", res["prompts_removed"].get(sdir.name) == 1)
+        check("migrate 移出外来文件", res["moved"].get(sdir.name) == ["_parsed_debate.json"])
+        check("migrate 后每日文件存在", (sdir / "events-2026-11-27.jsonl").exists())
+
+    # 23.9 配置 max_total_log_gb 序列化
+    cfg9 = SessionConfig()
+    check("默认 max_total_log_gb=50", cfg9.max_total_log_gb == 50.0, str(cfg9.max_total_log_gb))
+    check("to_dict 含 max_total_log_gb", cfg9.to_dict().get("max_total_log_gb") == 50.0)
+    check("from_dict 读取 max_total_log_gb",
+          SessionConfig.from_dict({"max_total_log_gb": 20}).max_total_log_gb == 20.0)
+
+
 # --------------------------------------------------------------------------
 
 def main() -> int:
@@ -1455,6 +1661,7 @@ def main() -> int:
     test_archive_retention_and_no_new_volume()
     test_archive_name_no_stack_v2()
     test_daily_log_file_and_retention()
+    test_log_cost_fusions_v151()
 
     print("\n" + "=" * 68)
     print(f"  通过 {PASS} 项，失败 {FAIL} 项")

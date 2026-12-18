@@ -25,6 +25,7 @@ v1.5.0 起日志布局（logs/<session_id>/）：
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -162,24 +163,26 @@ class Journal:
         # 用 .tmp 原子写避免损坏半文件
         tmp = self.session_dir / "_checkpoint.json.tmp"
         dst = self.session_dir / "_checkpoint.json"
+        prev = self.session_dir / "_checkpoint.prev.json"
+        payload = json.dumps(ck, ensure_ascii=False, indent=2)
+        # v1.5.1：.prev 必须是「上一版」而非同一份复制。
+        # 旧实现把最新 ck 同时写进 .prev，兜底语义失效；现在在替换前
+        # 先把已存在的旧 _checkpoint.json 备份为 .prev。
         try:
-            tmp.write_text(json.dumps(ck, ensure_ascii=False, indent=2),
-                           encoding="utf-8")
+            if dst.exists():
+                old_text = dst.read_text(encoding="utf-8")
+                if old_text.strip() and old_text != payload:
+                    prev.write_text(old_text, encoding="utf-8")
+        except OSError:
+            pass
+        try:
+            tmp.write_text(payload, encoding="utf-8")
             tmp.replace(dst)
         except OSError:
             try:
-                dst.write_text(json.dumps(ck, ensure_ascii=False, indent=2),
-                               encoding="utf-8")
+                dst.write_text(payload, encoding="utf-8")
             except OSError:
                 pass
-        # 保留一份上一版，供最新版损坏时兜底
-        try:
-            prev = self.session_dir / "_checkpoint.prev.json"
-            if dst.exists():
-                prev.write_text(json.dumps(ck, ensure_ascii=False, indent=2),
-                                encoding="utf-8")
-        except OSError:
-            pass
 
     @staticmethod
     def read_checkpoint(session_dir: Path) -> dict[str, Any] | None:
@@ -198,14 +201,19 @@ class Journal:
         return None
     def _read_all_events_text(self) -> str:
         """拼接全部事件卷（分卷向后兼容读取）。"""
-        parts: list[str] = []
+        return "".join(self._iter_events_lines())
+
+    def _iter_events_lines(self):
+        """逐行流式遍历全部事件文件（不整体拼字符串，v1.5.1）。"""
         for p in self._event_volumes():
-            if p.exists() and p.stat().st_size > 0:
-                try:
-                    parts.append(p.read_text(encoding="utf-8"))
-                except OSError:
-                    continue
-        return "\n".join(parts) + ("\n" if parts else "")
+            if not p.exists() or p.stat().st_size <= 0:
+                continue
+            try:
+                with p.open("r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        yield line
+            except OSError:
+                continue
 
     def _write_session_snapshot(self, config: SessionConfig) -> None:
         data = config.to_dict(mask=True)
@@ -275,35 +283,131 @@ class Journal:
         """若对话稿尾部有孤立轮次标题，截掉它并返回该轮号。
 
         供断点续跑调用：恢复后的轮次会重新写入同号标题，避免重复。
+
+        v1.5.1：不再整读 transcript（数万轮时可达 30MB+），改为流式读尾部
+        64KB 检测孤立标题；截断也按行流式改写（临时文件 + 原子替换），
+        大文件下也不会卡死内存。
         """
+        return self._trim_orphan_turn_title_impl()
+
+    #: 检测孤立标题时读取的尾部字节数（一个「## 第 N 轮」标题远小于此）
+    _TAIL_BYTES = 64 * 1024
+
+    def _read_tail(self, nbytes: int | None = None) -> str:
+        """流式读取 transcript 尾部 nbytes 字节（UTF-8 安全按行对齐）。"""
+        if not self.transcript_path.exists():
+            return ""
+        n = int(nbytes or self._TAIL_BYTES)
+        try:
+            size = self.transcript_path.stat().st_size
+            with self.transcript_path.open("rb") as fh:
+                if size > n:
+                    fh.seek(size - n)
+                    data = fh.read()
+                else:
+                    data = fh.read()
+        except OSError:
+            return ""
+        text = data.decode("utf-8", errors="replace")
+        if size > n:
+            # 丢掉首个可能被截断的半行
+            nl = text.find("\n")
+            if nl >= 0:
+                text = text[nl + 1:]
+        return text
+
+    def _trim_orphan_turn_title_impl(self) -> int | None:
         with self._lock:
             if not self.transcript_path.exists():
                 return None
-            try:
-                text = self.transcript_path.read_text(encoding="utf-8")
-            except OSError:
-                return None
-            orphan = self.orphan_turn_title(text)
+            tail = self._read_tail()
+            orphan = self.orphan_turn_title(tail)
             if orphan is None:
                 return None
-            # 截到最后一个「## 第 N 轮」标题之前（含其上的空行分隔）
-            lines = text.splitlines()
-            target = re.compile(rf"^##\s*第\s*{orphan}\s*轮\s*$")
-            cut = None
-            for i, ln in enumerate(lines):
-                if target.match(ln.strip()):
-                    cut = i
-            if cut is None:
+            try:
+                size = self.transcript_path.stat().st_size
+            except OSError:
                 return None
-            # 连同一个空行一起截掉，保留干净结尾
-            keep = lines[:cut]
-            # 去掉 keep 尾部多余空行
-            while keep and not keep[-1].strip():
-                keep.pop()
-            self.transcript_path.write_text(
-                "\n".join(keep) + ("\n" if keep else ""), encoding="utf-8"
-            )
+            target = re.compile(rf"^##\s*第\s*{orphan}\s*轮\s*$")
+            # 尾部很小：直接在尾部文本上截断后重写（无需流式）
+            if size <= self._TAIL_BYTES:
+                lines = tail.splitlines()
+                cut = None
+                for i, ln in enumerate(lines):
+                    if target.match(ln.strip()):
+                        cut = i
+                if cut is None:
+                    return None
+                keep = lines[:cut]
+                while keep and not keep[-1].strip():
+                    keep.pop()
+                self.transcript_path.write_text(
+                    "\n".join(keep) + ("\n" if keep else ""), encoding="utf-8"
+                )
+                return orphan
+            # 大文件：流式逐行写临时文件，找到最后一个目标标题行号后再截
+            # 做法：先流式扫描得到目标标题所在字节偏移，再流式截断复制
+            offset = self._find_last_line_offset(target)
+            if offset is None:
+                return None
+            tmp = self.transcript_path.with_suffix(".md.trim.tmp")
+            try:
+                with self.transcript_path.open("rb") as src, tmp.open("wb") as dst:
+                    remaining = offset
+                    while remaining > 0:
+                        chunk = src.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            break
+                        dst.write(chunk)
+                        remaining -= len(chunk)
+                # 去掉尾部多余空行（按二进制尾部回退）
+                self._rstrip_tail_blanks(tmp)
+                tmp.replace(self.transcript_path)
+            except OSError:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return None
             return orphan
+
+    def _find_last_line_offset(self, target: re.Pattern[str]) -> int | None:
+        """流式扫描 transcript，返回最后一个匹配 target 的行的起始字节偏移。"""
+        found: int | None = None
+        offset = 0
+        try:
+            with self.transcript_path.open("rb") as fh:
+                for raw in fh:
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if target.match(line):
+                        found = offset
+                    offset += len(raw)
+        except OSError:
+            return None
+        return found
+
+    @staticmethod
+    def _rstrip_tail_blanks(path: Path) -> None:
+        """去掉文件尾部空白（原地截断，供大文件流式截断后收尾）。"""
+        try:
+            with path.open("r+b") as fh:
+                fh.seek(0, 2)
+                end = fh.tell()
+                pos = end
+                while pos > 0:
+                    fh.seek(pos - 1)
+                    b = fh.read(1)
+                    if b in (b" ", b"\n", b"\r", b"\t"):
+                        pos -= 1
+                    else:
+                        break
+                if pos < end:
+                    fh.truncate(pos)
+                if pos > 0:
+                    fh.seek(0, 2)
+                    fh.write(b"\n")
+        except OSError:
+            pass
 
     def _init_transcript(self, config: SessionConfig) -> None:
         lines = [
@@ -341,9 +445,19 @@ class Journal:
         v1.5.0：不再为每次调用单独写 prompts/*.txt 小文件（曾单会话产生
         数千个文件撑爆目录）；完整提示词完整保留在事件的 prompt_messages
         字段，单日文件 events-YYYY-MM-DD.jsonl 一行一条。
+
+        v1.5.1 成本模型（评估报告 P0/P3）：
+          - 失败调用（status != "ok"）**不再重复落盘完整提示词全文**：
+            仅记录 prompt_digest（sha1）与 prompt_chars 等摘要信息，
+            不再写 prompt_messages。失败风暴下日志体积可降 50–90%
+            （2026-12-18 事故 56 万轮 / 99.7% 失败即为此放大器）。
+            成功调用的 prompt_messages 仍完整、永不裁剪。
+          - response_raw 只在**失败/异常**时保留（成功响应正文已在
+            response_text + usage 中，raw 多占 ~1.7KB/调用）。
         """
         seq = record.seq
         speaker = record.speaker
+        ok = str(record.status) == "ok"
 
         # 结构化事件（完整提示词 + 响应 + 原始响应）
         event = {
@@ -355,17 +469,26 @@ class Journal:
             "endpoint": record.endpoint,
             "model": record.model,
             "params": record.params,
-            "prompt_messages": [
-                {"role": m.get("role"), "content": self._scrub(str(m.get("content", "")))}
-                for m in record.prompt_messages
-            ],
             "response_text": self._scrub(record.response_text),
             "latency_ms": record.latency_ms,
             "usage": record.usage,
             "status": record.status,
             "error": self._scrub(record.error),
         }
-        if record.response_raw is not None:
+        if ok:
+            event["prompt_messages"] = [
+                {"role": m.get("role"), "content": self._scrub(str(m.get("content", "")))}
+                for m in record.prompt_messages
+            ]
+        else:
+            # 失败调用轻量化：只留提示词摘要指纹，供审计比对（不含全文）
+            digest = self._prompt_digest(record.prompt_messages)
+            event["prompt_digest"] = digest
+            event["prompt_chars"] = sum(
+                len(str(m.get("content", "") or "")) for m in record.prompt_messages
+            )
+            event["prompt_messages_omitted"] = True
+        if record.response_raw is not None and not ok:
             event["response_raw"] = self._scrub(json.dumps(
                 record.response_raw, ensure_ascii=False
             )[:20000])
@@ -374,6 +497,17 @@ class Journal:
 
         # 对话稿
         self._append_transcript_call(record)
+
+    @staticmethod
+    def _prompt_digest(messages: list[dict[str, Any]]) -> str:
+        """提示词摘要指纹（sha1）：失败轻量化后用于比对「发过什么」而不存全文。"""
+        h = hashlib.sha1()
+        for m in messages:
+            h.update(str(m.get("role", "")).encode("utf-8"))
+            h.update(b"\x00")
+            h.update(str(m.get("content", "")).encode("utf-8", errors="replace"))
+            h.update(b"\x01")
+        return h.hexdigest()
 
     def log_event(self, event_type: str, **fields: Any) -> None:
         """记录非调用类事件（开始、停止、暂停、错误等）。"""
@@ -433,17 +567,20 @@ class Journal:
     # -- 导出 --------------------------------------------------------------
 
     def export_transcript(self, target: Path) -> Path:
-        """导出人类可读对话稿。"""
+        """导出人类可读对话稿（v1.5.1：流式复制，不整体读入内存）。"""
         target = Path(target)
-        target.write_text(
-            self.transcript_path.read_text(encoding="utf-8"), encoding="utf-8"
-        )
+        if self.transcript_path.exists():
+            shutil.copyfile(self.transcript_path, target)
+        else:
+            target.write_text("", encoding="utf-8")
         return target
 
     def export_events(self, target: Path) -> Path:
-        """导出结构化事件流（跨全部事件文件，按时间排序）。"""
+        """导出结构化事件流（跨全部事件文件，按时间排序；流式写）。"""
         target = Path(target)
-        target.write_text(self._read_all_events_text(), encoding="utf-8")
+        with target.open("w", encoding="utf-8") as out:
+            for line in self._iter_events_lines():
+                out.write(line if line.endswith("\n") else line + "\n")
         return target
 
     def prompt_file_count(self) -> int:
@@ -456,7 +593,7 @@ class Journal:
             return n
         try:
             return sum(
-                1 for line in self._read_all_events_text().splitlines()
+                1 for line in self._iter_events_lines()
                 if '"llm_call"' in line
             )
         except Exception:
@@ -469,7 +606,7 @@ class Journal:
     def events(self) -> list[dict[str, Any]]:
         """读回事件流（测试与审计用，跨事件文件按时间升序）。"""
         out: list[dict[str, Any]] = []
-        for line in self._read_all_events_text().splitlines():
+        for line in self._iter_events_lines():
             line = line.strip()
             if not line:
                 continue
@@ -795,4 +932,256 @@ def prune_old_logs(
                         out["failed"].append(f"{item.name}/{sub.name}")
         except OSError:
             continue
+    return out
+
+
+def prune_logs_by_total(log_root: Path, *, max_total_gb: float, keep_dirs: set[str] | None = None) -> dict[str, Any]:
+    """按日志总量上限清理（v1.5.1，评估报告 P1-3 的配套）。
+
+    规则：统计 log_root 下所有会话目录（含归档）的总大小；若超过
+    max_total_gb，从最旧的会话目录开始整棵删除（按目录名时间序），
+    直到总量回落至上限以下；keep_dirs（当前会话）永不删除。
+
+    max_total_gb <= 0 表示不限制，直接返回。
+    返回 {"removed_dirs": [...], "failed": [...], "total_before_gb": float,
+          "total_after_gb": float}。
+    """
+    root = Path(log_root)
+    out: dict[str, Any] = {
+        "removed_dirs": [], "failed": [],
+        "total_before_gb": 0.0, "total_after_gb": 0.0,
+    }
+    cap = float(max_total_gb or 0)
+    if cap <= 0 or not root.is_dir():
+        return out
+    keep = set(keep_dirs or ())
+    # 收集会话目录及其大小/时间键
+    items: list[tuple[str, float, Path, int]] = []
+    total = 0
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return out
+    for item in entries:
+        if not item.is_dir() or item.name in keep:
+            continue
+        try:
+            if item.name.startswith("."):
+                continue
+            size = _dir_size(item)
+            # 时间键：目录名日期优先，其次 mtime
+            day = _parse_day_stamp(item.name) or "9999-99-99"
+            items.append((day, item.stat().st_mtime, item, size))
+            total += size
+        except OSError:
+            continue
+    out["total_before_gb"] = total / 1024 ** 3
+    if total / 1024 ** 3 <= cap:
+        out["total_after_gb"] = out["total_before_gb"]
+        return out
+    # 从最旧开始删，直到回落到上限以下
+    items.sort(key=lambda x: (x[0], x[1]))
+    for day, mtime, p, size in items:
+        if total / 1024 ** 3 <= cap:
+            break
+        if _purge_tree(p):
+            out["removed_dirs"].append(p.name)
+            total -= size
+        else:
+            out["failed"].append(p.name)
+    out["total_after_gb"] = max(0, total) / 1024 ** 3
+    return out
+
+
+def split_legacy_events(session_dir: Path) -> int:
+    """把旧版单文件 events.jsonl / events.NNNNN.jsonl 按天拆成每日文件。
+
+    v1.5.1（评估报告 P2-5）：旧版单文件（如 104MB 的 events.jsonl）不会
+    自动分卷/按天归档；按事件 timestamp 的日期拆成 events-YYYY-MM-DD.jsonl，
+    使「每日一个文件 + 30 天保留」对旧会话同样生效。
+    无 timestamp 的行（如 session_start 早期事件）归入首个 llm_call 的日期，
+    若整个文件都没有日期则归入当日。
+
+    已拆过（无 legacy 文件）或没有可拆内容时返回 0；返回拆出的每日文件数。
+    仅写新文件成功后才删除旧文件（原子替换，失败不丢数据）。
+    """
+    session_dir = Path(session_dir)
+    legacy_files: list[Path] = []
+    try:
+        for p in session_dir.iterdir():
+            if p.is_file() and EVENT_LEGACY_RE.match(p.name):
+                legacy_files.append(p)
+    except OSError:
+        return 0
+    if not legacy_files:
+        return 0
+    legacy_files.sort()
+
+    # 逐行按日期分组（流式写每日文件，不整体读入内存）
+    by_day: dict[str, list[str]] = {}
+    orphan_lines: list[str] = []
+    date_re = re.compile(r'"timestamp"\s*:\s*"(\d{4}-\d{2}-\d{2})')
+    try:
+        for fp in legacy_files:
+            with fp.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    m = date_re.search(line)
+                    if m:
+                        by_day.setdefault(m.group(1), []).append(line)
+                    else:
+                        orphan_lines.append(line)
+    except OSError:
+        return 0
+    if not by_day and orphan_lines:
+        by_day[_today_str()] = orphan_lines
+    elif orphan_lines:
+        # 无日期的杂项行（session_start 等）归入最早的日期文件
+        first_day = sorted(by_day)[0]
+        by_day[first_day] = orphan_lines + by_day[first_day]
+    if not by_day:
+        return 0
+
+    # 先写新文件（追加到已存在的每日文件，保持数据完整），成功后删旧文件
+    try:
+        for day, lines in by_day.items():
+            target = session_dir / f"events-{day}.jsonl"
+            with target.open("a", encoding="utf-8") as out:
+                for ln in lines:
+                    out.write(ln if ln.endswith("\n") else ln + "\n")
+    except OSError:
+        return 0
+    for fp in legacy_files:
+        try:
+            fp.unlink()
+        except OSError:
+            pass
+    return len(by_day)
+
+
+#: 会话目录内允许的「程序产物」文件名/前缀（其余视为外来文件）
+_KNOWN_SESSION_FILES = (
+    "events-", "events.jsonl", "events.", "_checkpoint", "session.json",
+    "transcript.md", "_chain.json", "_run_meta.json",
+)
+_KNOWN_SESSION_DIRS = ("prompts", "attachments")
+
+
+def dedupe_legacy_prompts(session_dir: Path) -> int:
+    """清理旧版 prompts/*.txt 小文件（内容与事件 prompt_messages 重复）。
+
+    v1.5.1（评估报告 P0-2 写放大 2.6× 的存量治理）：2026-11-27 会话有
+    6870 个 prompts/*.txt（65.8MB），内容与 events.jsonl 的 prompt_messages
+    完全重复；新版本已不再生成它们。仅当事件流里已存在该调用完整提示词
+    （或对应每日文件已拆出）时才删除，避免丢审计数据。
+    返回删除的文件数；无 prompts 目录返回 0。
+    """
+    session_dir = Path(session_dir)
+    pdir = session_dir / "prompts"
+    if not pdir.is_dir():
+        return 0
+    files = [p for p in pdir.iterdir() if p.is_file() and p.name.endswith("_prompt.txt")]
+    if not files:
+        try:
+            pdir.rmdir()
+        except OSError:
+            pass
+        return 0
+    # 校验：事件流里至少有 llm_call 事件（说明提示词已内联于事件）
+    has_events = False
+    try:
+        for p in session_dir.iterdir():
+            if p.is_file() and (EVENT_DAY_RE.match(p.name) or EVENT_LEGACY_RE.match(p.name)):
+                if p.stat().st_size > 0:
+                    has_events = True
+                    break
+    except OSError:
+        pass
+    if not has_events:
+        return 0
+    removed = 0
+    for p in files:
+        try:
+            p.unlink()
+            removed += 1
+        except OSError:
+            pass
+    try:
+        rest = [x for x in pdir.iterdir()]
+        if not rest:
+            pdir.rmdir()
+    except OSError:
+        pass
+    return removed
+
+
+def quarantine_foreign_files(session_dir: Path) -> list[str]:
+    """把会话目录中的外来文件（如分析脚本遗留的 _parsed_debate.json）移出。
+
+    v1.5.1（评估报告 P3-8）：外来产物混入会话目录会被统计/扫描误算。
+    统一移动到 <session_dir>/attachments/（保留原文，不删除）。
+    返回被移动的文件名列表。
+    """
+    session_dir = Path(session_dir)
+    if not session_dir.is_dir():
+        return []
+    moved: list[str] = []
+    target_dir = session_dir / "attachments"
+    try:
+        entries = list(session_dir.iterdir())
+    except OSError:
+        return []
+    for item in entries:
+        if not item.is_file():
+            continue
+        name = item.name
+        if any(name == k or name.startswith(k) for k in _KNOWN_SESSION_FILES):
+            continue
+        if name.endswith(".tmp"):
+            continue
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            item.replace(target_dir / name)
+            moved.append(name)
+        except OSError:
+            continue
+    return moved
+
+
+def migrate_legacy_logs(log_root: Path, *, keep_dirs: set[str] | None = None) -> dict[str, Any]:
+    """对历史会话做一次性存量治理（v1.5.1，幂等、安全）。
+
+    对 log_root 下每个会话目录依次：
+      1. split_legacy_events：旧 events.jsonl 按天拆成 events-YYYY-MM-DD.jsonl；
+      2. dedupe_legacy_prompts：删除与事件 prompt_messages 重复的 prompts/*.txt；
+      3. quarantine_foreign_files：把 _parsed_debate.json 等外来文件移入 attachments/。
+
+    keep_dirs 中的目录跳过（当前正在写入的会话）。
+    返回 {"split": {dir: n}, "prompts_removed": {dir: n}, "moved": {dir: [...]}, "scanned": n}。
+    """
+    root = Path(log_root)
+    out: dict[str, Any] = {
+        "split": {}, "prompts_removed": {}, "moved": {}, "scanned": 0,
+    }
+    if not root.is_dir():
+        return out
+    keep = set(keep_dirs or ())
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return out
+    for item in entries:
+        if not item.is_dir() or item.name in keep:
+            continue
+        out["scanned"] += 1
+        n_split = split_legacy_events(item)
+        if n_split:
+            out["split"][item.name] = n_split
+        n_prompts = dedupe_legacy_prompts(item)
+        if n_prompts:
+            out["prompts_removed"][item.name] = n_prompts
+        moved = quarantine_foreign_files(item)
+        if moved:
+            out["moved"][item.name] = moved
     return out

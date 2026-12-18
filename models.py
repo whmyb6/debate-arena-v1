@@ -195,6 +195,8 @@ class SessionConfig:
     #: 日志保留天数（v1.5.0）：超过该天数的会话目录 / 每日事件文件在启动时
     #: 自动清理；0 表示不清理（保留全部）。
     log_retention_days: int = 30
+    #: 日志总量上限（GB，v1.5.1）：超过时从最旧的会话开始清理；0 表示不限制。
+    max_total_log_gb: float = 50.0
 
     def to_dict(self, *, mask: bool = True) -> dict[str, Any]:
         return {
@@ -218,6 +220,7 @@ class SessionConfig:
             "resume_replay_turns": self.resume_replay_turns,
             "checkpoint_interval": self.checkpoint_interval,
             "log_retention_days": self.log_retention_days,
+            "max_total_log_gb": self.max_total_log_gb,
         }
 
     @classmethod
@@ -269,6 +272,9 @@ class SessionConfig:
         )
         cfg.log_retention_days = max(0, int(
             data.get("log_retention_days", cfg.log_retention_days)
+        ))
+        cfg.max_total_log_gb = max(0.0, float(
+            data.get("max_total_log_gb", cfg.max_total_log_gb)
         ))
         return cfg
 

@@ -5,10 +5,32 @@
 """
 
 #: 当前版本号（major.minor.patch）
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 
 #: 变更历史（新版本在前）
 HISTORY: list[tuple[str, str]] = [
+    (
+        "1.5.1",
+        "日志成本模型 8 项问题全部修复（评估报告 P0-P3 落地）：\n"
+        "  - [P0-1] 失败调用轻量化：status != ok 时不再落盘 prompt_messages 全文，\n"
+        "    只记录 prompt_digest（sha1）+ prompt_chars + prompt_messages_omitted；\n"
+        "    失败风暴下日志体积降 50-90%（硬核约束：成功调用仍完整保留全文）；\n"
+        "  - [P0-2] 存量 prompts/*.txt 去重清理：dedupe_legacy_prompts() 删除与\n"
+        "    事件 prompt_messages 重复的旧小文件（仅确认事件流已存在才删，防丢数据）；\n"
+        "  - [P1-3] 日志总量上限：新增 max_total_log_gb（默认 50GB）与\n"
+        "    prune_logs_by_total()，超过上限从最旧会话开始整棵清理；\n"
+        "  - [P2-4] checkpoint.prev 语义修复：替换前先把旧 _checkpoint.json\n"
+        "    备份为 .prev，真正可兜底（旧实现写的是同一份）；\n"
+        "  - [P2-5] 旧单文件按天拆分：split_legacy_events() 按事件 timestamp 日期\n"
+        "    拆成 events-YYYY-MM-DD.jsonl，旧 104MB events.jsonl 纳入每日保留体系；\n"
+        "  - [P2-6] transcript 流式化：trim_orphan_turn_title 只读尾部 64KB（大文件\n"
+        "    流式截断 + 原子替换），export_transcript 改 shutil.copyfile；\n"
+        "  - [P3-7] response_raw 仅失败/异常时保留（成功响应正文已在 response_text）；\n"
+        "  - [P3-8] 外来文件隔离：quarantine_foreign_files() 把 _parsed_debate.json\n"
+        "    等分析产物移入 <会话>/attachments/（保留原文，不删除）；\n"
+        "  - 启动流程接入历史治理 migrate_legacy_logs()（幂等、keep_dirs 保护当前会话）；\n"
+        "  - 新增 41 项回归断言（失败轻量化/prev 语义/流式截断/拆分/总量上限/隔离）。",
+    ),
     (
         "1.5.0",
         "日志机制重构：每日一个日志文件 + 只保留最近 30 天：\n"
@@ -28,7 +50,7 @@ HISTORY: list[tuple[str, str]] = [
         "    后缀，得到纯净基础会话名；\n"
         "  - archive_session_dir() 新卷名改为基于基础名扫描递增\n"
         "    （扫描 root 内 base.vN 取最大版本+1），不再在已含后缀的当前名上\n"
-        "    拼接 .v2。即便对"已叠 28 层 .v2"的事故目录归档，新卷也回到\n"
+        "    拼接 .v2。即便对「已叠 28 层 .v2」的事故目录归档，新卷也回到\n"
         "    干净的 base.v3，绝不再叠加；\n"
         "  - 修复连续归档时因 base.v2 被改名而重复创建同名目录的问题\n"
         "    （此前第 3 次归档会彼此覆盖，仅产生 2 个归档）；\n"
