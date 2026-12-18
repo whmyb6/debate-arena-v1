@@ -192,6 +192,9 @@ class SessionConfig:
     #: checkpoint 落盘间隔（轮）：每 N 轮写一次轻量进度快照，
     #: 供断点续跑做增量恢复（避免重读几十 GB 历史）。0 表示关闭。
     checkpoint_interval: int = 100
+    #: 日志保留天数（v1.5.0）：超过该天数的会话目录 / 每日事件文件在启动时
+    #: 自动清理；0 表示不清理（保留全部）。
+    log_retention_days: int = 30
 
     def to_dict(self, *, mask: bool = True) -> dict[str, Any]:
         return {
@@ -214,6 +217,7 @@ class SessionConfig:
             "retry_backoff_max": self.retry_backoff_max,
             "resume_replay_turns": self.resume_replay_turns,
             "checkpoint_interval": self.checkpoint_interval,
+            "log_retention_days": self.log_retention_days,
         }
 
     @classmethod
@@ -263,6 +267,9 @@ class SessionConfig:
         cfg.checkpoint_interval = int(
             data.get("checkpoint_interval", cfg.checkpoint_interval)
         )
+        cfg.log_retention_days = max(0, int(
+            data.get("log_retention_days", cfg.log_retention_days)
+        ))
         return cfg
 
     def get_speaker(self, speaker: Speaker) -> SpeakerConfig:

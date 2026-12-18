@@ -149,13 +149,13 @@ def main() -> int:
 
     # ---- 4. 留痕核查 ----
     print("\n[5] 完整提示词留痕核查")
-    prompt_files = sorted((orch.session_dir / "prompts").glob("*_prompt.txt"))
     events = orch.journal.events()
     calls = [e for e in events if e.get("type") == "llm_call"]
+    day_files = [p for p in orch.session_dir.iterdir()
+                 if p.is_file() and p.name.startswith("events-")]
 
-    check("提示词档案数 == 调用事件数",
-          len(prompt_files) == len(calls),
-          f"档案 {len(prompt_files)}，事件 {len(calls)}")
+    check("当日事件文件存在（每日一个）", len(day_files) == 1,
+          str([p.name for p in day_files]))
     check("每次调用都含完整提示词",
           all(e.get("prompt_messages") for e in calls))
     check("事件记录了真实端点",
@@ -179,7 +179,7 @@ def main() -> int:
               last["prompt_messages"][-1]["role"] == "user")
 
     # 密钥不应出现在日志（此处无密钥，但流程仍应成立）
-    raw = (orch.session_dir / "events.jsonl").read_text(encoding="utf-8")
+    raw = day_files[0].read_text(encoding="utf-8") if day_files else ""
     check("日志可正常读取", len(raw) > 0)
 
     # ---- 5. 无限循环 + 用户停止 ----

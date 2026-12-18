@@ -1,14 +1,22 @@
-"""日志留痕：完整提示词、原始响应、结构化事件流。
+"""日志留痕：结构化事件流（含完整提示词与原始响应）、对话稿、会话配置。
 
 这是本项目最关键的可追溯性保证。核心承诺：
 
   **每一次发送给任何一个大模型的完整提示词，都原样落盘。**
 
-具体产物（logs/<session_id>/）：
-  events.jsonl      全量结构化事件流，逐行 JSON，便于程序化审计
-  prompts/NNNN_X_prompt.txt   每次调用的完整提示词，人类可读分档存档
-  transcript.md     人可读的对话稿
-  session.json      会话配置快照（密钥脱敏）
+v1.5.0 起日志布局（logs/<session_id>/）：
+  events-YYYY-MM-DD.jsonl   每日一个结构化事件文件（逐行 JSON，含完整
+                            prompt_messages / response_text / response_raw）
+  transcript.md             人可读的对话稿
+  session.json              会话配置快照（密钥脱敏）
+  _checkpoint.json          断点续跑进度快照
+
+不再为每次调用单独生成 prompts/*.txt 小文件（曾单会话产生数千个小文件，
+把目录撑爆）；完整提示词本就在事件的 prompt_messages 字段里。
+旧版 events.jsonl / events.NNNNN.jsonl / prompts/ 仍可被读取兼容。
+
+保留策略：prune_old_logs() 按 log_retention_days（默认 30 天）清理过期
+会话目录与过期每日事件文件。
 
 安全约定：
 - api_key 一律经 mask_secret 脱敏后才写盘；
@@ -21,10 +29,21 @@ import json
 import re
 import shutil
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 from models import LlmCallRecord, SessionConfig, Speaker, Turn, mask_secret
+
+#: 每日事件文件名（events-2026-12-18.jsonl）
+EVENT_DAY_RE = re.compile(r"^events-(\d{4}-\d{2}-\d{2})\.jsonl$")
+#: 旧版分卷事件文件名（events.jsonl / events.00002.jsonl）
+EVENT_LEGACY_RE = re.compile(r"^events(?:\.(\d{5}))?\.jsonl$")
+
+
+def _today_str() -> str:
+    """本地日期 YYYY-MM-DD（每日文件分界用）。"""
+    return time.strftime("%Y-%m-%d")
 
 
 class Journal:
@@ -43,13 +62,14 @@ class Journal:
         seed_seq: int = 0,
         max_volume_mb: float = 64.0,
     ) -> None:
+        """max_volume_mb 参数保留仅为兼容旧调用（v1.5.0 起事件流按天分文件，
+        不再按体积轮转）。"""
         self.session_dir = Path(session_dir)
-        self.prompts_dir = self.session_dir / "prompts"
         self.transcript_path = self.session_dir / "transcript.md"
         self.session_path = self.session_dir / "session.json"
-        #: 事件流按体积分卷：events.jsonl 为首卷，超过上限后轮转为
-        #: events.00002.jsonl / events.00003.jsonl …，避免单文件无限膨胀。
-        #: 0 表示不分卷（保持旧单文件行为）。
+        #: 兼容性保留：旧代码若访问 prompts_dir 不报错（新版本不再写该目录）
+        self.prompts_dir = self.session_dir / "prompts"
+        #: 不再按体积分卷（保留属性以兼容旧引用）
         self.max_volume_bytes = int(float(max_volume_mb or 0) * 1024 * 1024)
 
         self._lock = threading.Lock()
@@ -57,7 +77,6 @@ class Journal:
         self._secrets: list[str] = self._collect_secrets(config)
 
         self.session_dir.mkdir(parents=True, exist_ok=True)
-        self.prompts_dir.mkdir(parents=True, exist_ok=True)
         self._write_session_snapshot(config)
         # 断点续跑模式：已有对话稿时不重写，只在尾部追加
         has_history = (
@@ -68,57 +87,53 @@ class Journal:
         if not has_history:
             self._init_transcript(config)
 
-    # -- 事件流分卷 --------------------------------------------------------
+    # -- 事件流：每日一个文件（v1.5.0） ------------------------------------
 
+    def _event_day_path(self, day: str | None = None) -> Path:
+        """当日事件文件路径：events-YYYY-MM-DD.jsonl。"""
+        return self.session_dir / f"events-{day or _today_str()}.jsonl"
+
+    def event_files(self) -> list[Path]:
+        """本会话全部事件文件（按时间升序）。
+
+        兼容三种命名：
+          1. 新：events-YYYY-MM-DD.jsonl（每日一个）
+          2. 旧：events.jsonl（首个单文件）+ events.NNNNN.jsonl（分卷）
+        """
+        day_files: list[tuple[str, Path]] = []
+        legacy: list[tuple[int, Path]] = []
+        try:
+            entries = list(self.session_dir.iterdir())
+        except OSError:
+            entries = []
+        for p in entries:
+            if not p.is_file():
+                continue
+            m = EVENT_DAY_RE.match(p.name)
+            if m:
+                day_files.append((m.group(1), p))
+                continue
+            m2 = EVENT_LEGACY_RE.match(p.name)
+            if m2:
+                n = int(m2.group(1)) if m2.group(1) else 1
+                legacy.append((n, p))
+        day_files.sort(key=lambda x: x[0])
+        legacy.sort(key=lambda x: x[0])
+        # 旧的（无日期）卷排在前面，每日文件按日期排序
+        return [p for _, p in legacy] + [p for _, p in day_files]
+
+    #: 兼容旧名：返回全部事件文件
     def _event_volumes(self) -> list[Path]:
-        """当前会话的全部事件卷（含空/不存在的首卷，按卷号升序）。"""
-        out = [self.session_dir / "events.jsonl"]
-        for n in range(2, 10000):
-            p = self.session_dir / f"events.{n:05d}.jsonl"
-            if p.exists():
-                out.append(p)
-            else:
-                break
-        return out
+        return self.event_files()
 
     def _current_event_volume(self) -> Path:
-        vols = self._event_volumes()
-        return vols[-1]
-
-    def _roll_event_volume_if_needed(self) -> Path:
-        """若当前卷超过体积上限则轮转，返回应写入的卷路径（锁内调用）。"""
-        target = self._current_event_volume()
-        if self.max_volume_bytes <= 0:
-            return target
-        try:
-            if target.exists() and target.stat().st_size >= self.max_volume_bytes:
-                # 找下一个尚未使用的卷号
-                n = len(self._event_volumes()) + 1
-                target = self.session_dir / f"events.{n:05d}.jsonl"
-                target.touch(exist_ok=True)
-                self._volume_note(target)
-        except OSError:
-            pass
-        return target
-
-    def _volume_note(self, vol: Path) -> None:
-        """新卷首行写入一行注释性事件（便于人工核对分卷边界）。"""
-        try:
-            from datetime import datetime, timezone
-            note = {
-                "type": "volume_roll",
-                "file": vol.name,
-                "timestamp": datetime.now(timezone.utc).astimezone().isoformat(),
-            }
-            with vol.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(note, ensure_ascii=False) + "\n")
-        except Exception:
-            pass
+        """当前应写入的事件文件 = 当日文件。"""
+        return self._event_day_path()
 
     def _append_event(self, event: dict[str, Any]) -> None:
         line = json.dumps(event, ensure_ascii=False)
         with self._lock:
-            target = self._roll_event_volume_if_needed()
+            target = self._event_day_path()
             with target.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
 
@@ -304,7 +319,7 @@ class Journal:
             f"- 滑动窗口：最近 {config.window_turns} 轮",
             f"- 停止模式：{config.stop_mode.label}",
             "",
-            "> 完整提示词见 prompts/ 目录，结构化事件见 events.jsonl。",
+            "> 完整提示词与结构化事件见 events-YYYY-MM-DD.jsonl（每日一个文件）。",
             "> 下方为逐轮对话正文。",
             "",
         ]
@@ -322,23 +337,15 @@ class Journal:
         """记录一次模型调用的全量留痕。
 
         这是 FR-5 的落点：prompt_messages 为完整提示词，绝不被裁剪。
+
+        v1.5.0：不再为每次调用单独写 prompts/*.txt 小文件（曾单会话产生
+        数千个文件撑爆目录）；完整提示词完整保留在事件的 prompt_messages
+        字段，单日文件 events-YYYY-MM-DD.jsonl 一行一条。
         """
-        # 1) 分档存档完整提示词
         seq = record.seq
         speaker = record.speaker
-        prompt_file = self.prompts_dir / f"{seq:04d}_{speaker}_prompt.txt"
-        header = [
-            f"# seq={seq} turn={record.turn} speaker={speaker}",
-            f"# time={record.timestamp}",
-            f"# endpoint={record.endpoint}",
-            f"# model={record.model}",
-            f"# params={json.dumps(record.params, ensure_ascii=False)}",
-            "",
-        ]
-        body = self._scrub(record.prompt_full_text)
-        prompt_file.write_text("\n".join(header) + body, encoding="utf-8")
 
-        # 2) 结构化事件
+        # 结构化事件（完整提示词 + 响应 + 原始响应）
         event = {
             "type": "llm_call",
             "seq": seq,
@@ -352,7 +359,6 @@ class Journal:
                 {"role": m.get("role"), "content": self._scrub(str(m.get("content", "")))}
                 for m in record.prompt_messages
             ],
-            "prompt_file": prompt_file.name,
             "response_text": self._scrub(record.response_text),
             "latency_ms": record.latency_ms,
             "usage": record.usage,
@@ -366,7 +372,7 @@ class Journal:
 
         self._append_event(event)
 
-        # 3) 对话稿
+        # 对话稿
         self._append_transcript_call(record)
 
     def log_event(self, event_type: str, **fields: Any) -> None:
@@ -435,17 +441,33 @@ class Journal:
         return target
 
     def export_events(self, target: Path) -> Path:
-        """导出结构化事件流（跨全部分卷）。"""
+        """导出结构化事件流（跨全部事件文件，按时间排序）。"""
         target = Path(target)
         target.write_text(self._read_all_events_text(), encoding="utf-8")
         return target
 
     def prompt_file_count(self) -> int:
-        """已存档的完整提示词份数（用于测试与界面展示）。"""
-        return len(list(self.prompts_dir.glob("*_prompt.txt")))
+        """已留痕的完整提示词份数（v1.5.0 起即 llm_call 事件条数）。
+
+        兼容旧语义：旧会话若仍有 prompts/*.txt 文件则一并计入。
+        """
+        n = len(list(self.prompts_dir.glob("*_prompt.txt"))) if self.prompts_dir.exists() else 0
+        if n:
+            return n
+        try:
+            return sum(
+                1 for line in self._read_all_events_text().splitlines()
+                if '"llm_call"' in line
+            )
+        except Exception:
+            return 0
+
+    def current_event_file(self) -> Path:
+        """当前写入的事件文件（当日文件）。"""
+        return self._event_day_path()
 
     def events(self) -> list[dict[str, Any]]:
-        """读回事件流（测试与审计用，跨分卷按卷号升序）。"""
+        """读回事件流（测试与审计用，跨事件文件按时间升序）。"""
         out: list[dict[str, Any]] = []
         for line in self._read_all_events_text().splitlines():
             line = line.strip()
@@ -677,3 +699,100 @@ def archive_session_dir(
     except OSError:
         return None
     return new_dir
+
+
+# --------------------------------------------------------------------------
+# 日志保留策略（v1.5.0）：只保留最近 N 天
+# --------------------------------------------------------------------------
+
+#: 默认保留天数（超过则清理）
+DEFAULT_RETENTION_DAYS = 30
+
+
+def _parse_day_stamp(name: str) -> str | None:
+    """从目录/文件名里解析日期 YYYY-MM-DD。
+
+    支持：
+      - 会话目录名 2026-12-16_20-41-05_727（取前 10 位）
+      - 归档目录名 ..._727.ARCHIVED.20261218_021134（取 ARCHIVED.<yyyyMMdd>）
+      - 每日事件文件 events-2026-12-18.jsonl（取中段日期）
+    解析失败返回 None。
+    """
+    m = EVENT_DAY_RE.match(name)
+    if m:
+        return m.group(1)
+    m = re.search(r"\.ARCHIVED\.(\d{4})(\d{2})(\d{2})_\d+", name)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})[_\d-]", name)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _older_than_days(day: str | None, cutoff: str) -> bool:
+    """day 是否早于 cutoff（YYYY-MM-DD 字典序即时间序）。"""
+    return bool(day) and day < cutoff
+
+
+def prune_old_logs(
+    log_root: Path,
+    *,
+    retention_days: int = DEFAULT_RETENTION_DAYS,
+    keep_dirs: set[str] | None = None,
+) -> dict[str, Any]:
+    """清理超过 retention_days 天的日志：整个过期会话目录 + 会话内过期每日文件。
+
+    规则：
+      - 会话目录（含 .ARCHIVED 归档目录）以「目录名里的日期」判断是否过期；
+      - 过期目录整棵删除（_purge_tree，磁盘满时截断兜底）；
+      - 会话目录未过期时，只删其中日期早于 cutoff 的 events-YYYY-MM-DD.jsonl；
+      - 保留 keep_dirs（当前正在使用的会话目录）永不删除。
+
+    返回 {"removed_dirs": [...], "removed_files": [...], "failed": [...]}。
+    只读诊断与写入互不冲突（调用方应在启动时调用，避免与运行中写入竞争）。
+    """
+    import datetime as _dt
+
+    root = Path(log_root)
+    out: dict[str, Any] = {"removed_dirs": [], "removed_files": [], "failed": []}
+    if not root.is_dir():
+        return out
+    days = max(1, int(retention_days or DEFAULT_RETENTION_DAYS))
+    cutoff = (_dt.datetime.now() - _dt.timedelta(days=days)).strftime("%Y-%m-%d")
+    keep = set(keep_dirs or ())
+
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return out
+
+    for item in entries:
+        if not item.is_dir():
+            continue
+        if item.name in keep:
+            continue
+        day = _parse_day_stamp(item.name)
+        if day and _older_than_days(day, cutoff):
+            if _purge_tree(item):
+                out["removed_dirs"].append(item.name)
+            else:
+                out["failed"].append(item.name)
+            continue
+        # 目录未过期：清理其中的过期每日事件文件
+        try:
+            for sub in item.iterdir():
+                if not sub.is_file():
+                    continue
+                m = EVENT_DAY_RE.match(sub.name)
+                if not m:
+                    continue
+                if _older_than_days(m.group(1), cutoff):
+                    try:
+                        sub.unlink()
+                        out["removed_files"].append(f"{item.name}/{sub.name}")
+                    except OSError:
+                        out["failed"].append(f"{item.name}/{sub.name}")
+        except OSError:
+            continue
+    return out

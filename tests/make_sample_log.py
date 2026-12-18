@@ -57,10 +57,11 @@ def main() -> int:
     print(f"  A tokens {snap['a_tokens']}，B tokens {snap['b_tokens']}，"
           f"合计 {snap['total_tokens']}")
 
-    prompts = sorted((orch.session_dir / "prompts").glob("*_prompt.txt"))
-    print(f"\n完整提示词档案：{len(prompts)} 份")
-    for p in prompts[:2]:
-        print(f"  {p.name}")
+    day_files = sorted(
+        p for p in orch.session_dir.iterdir()
+        if p.is_file() and p.name.startswith("events-")
+    )
+    print(f"\n每日事件文件：{[p.name for p in day_files]}")
 
     calls = [e for e in orch.journal.events() if e.get("type") == "llm_call"]
     print(f"调用事件：{len(calls)} 条，全部含完整提示词："

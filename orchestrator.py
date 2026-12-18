@@ -28,7 +28,12 @@ from typing import Any, Callable
 
 from config import LOG_DIR
 from context import ConversationContext
-from journal import Journal, create_session_dir, prune_archived_volumes
+from journal import (
+    Journal,
+    create_session_dir,
+    prune_archived_volumes,
+    prune_old_logs,
+)
 from llm_client import LlmClient
 from models import (
     ChatMessage,
@@ -167,6 +172,8 @@ class Orchestrator:
         """
         session_dir = Path(session_dir)
         events_path = session_dir / "events.jsonl"
+        # v1.5.0：事件流可能按天分文件（events-YYYY-MM-DD.jsonl）
+        # 以及旧的按体积分卷（events.jsonl / events.NNNNN.jsonl）。统一枚举。 
         out: dict[str, Any] = {
             "turns": [],
             "last_turn": 0,
@@ -241,8 +248,10 @@ class Orchestrator:
                                           int(src.get(f, 0) or 0))
                         out[key] = base
 
-        # 需要回放上下文的卷：仅扫 checkpoint 记录卷 + 其后可能新增的卷。
-        # 事件卷号形如 events.jsonl(首卷) / events.NNNNN.jsonl。
+        # 需要回放上下文的事件文件：支持
+        #   1) 旧版 events.jsonl / events.NNNNN.jsonl 分卷
+        #   2) v1.5.0 每日文件 events-YYYY-MM-DD.jsonl
+        # checkpoint 记录 event_vol 为「当时写入的文件名」，据此筛尾部兼容。
         def _vol_num(name: str) -> int:
             m = re.match(r"^events(?:\.(\d+))?\.jsonl$", name or "")
             if m and m.group(1):
@@ -254,20 +263,41 @@ class Orchestrator:
         scan_from = max(1, cp_num - 2) if cp_num else 1
         only_tails = cp is not None and cp_seq > 0
 
-        # 兼容事件流分卷：events.jsonl 为首卷，其余 events.NNNNN.jsonl 按卷号追加。
-        # 先算出实际卷号列表，再按 checkpoint 需要过滤。
-        all_vols: list[tuple[int, Path]] = [(1, events_path)]
-        for n in range(2, 10000):
-            p = session_dir / f"events.{n:05d}.jsonl"
-            if p.exists():
-                all_vols.append((n, p))
+        # 枚举实际存在的事件文件（旧分卷在前 + 每日文件按日期升序）
+        day_files: list[tuple[str, Path]] = []
+        legacy_vols: list[tuple[int, Path]] = []
+        try:
+            for p in session_dir.iterdir():
+                if not p.is_file():
+                    continue
+                md = re.match(r"^events-(\d{4}-\d{2}-\d{2})\.jsonl$", p.name)
+                if md:
+                    day_files.append((md.group(1), p))
+                    continue
+                ml = re.match(r"^events(?:\.(\d{5}))?\.jsonl$", p.name)
+                if ml:
+                    legacy_vols.append((int(ml.group(1)) if ml.group(1) else 1, p))
+        except OSError:
+            pass
+        day_files.sort(key=lambda x: x[0])
+        legacy_vols.sort(key=lambda x: x[0])
+        all_files: list[Path] = [p for _, p in legacy_vols] + [p for _, p in day_files]
+        if not all_files:
+            all_files = [events_path]
+
+        # checkpoint 快速路径：只保留 checkpoint 记录的文件及其后的文件
+        vol_paths: list[Path] = all_files
+        if only_tails and cp_vol:
+            names = [p.name for p in all_files]
+            if cp_vol in names:
+                idx = names.index(cp_vol)
+                vol_paths = all_files[max(0, idx - 1):]
             else:
-                break
-        vol_paths: list[Path] = [
-            p for num, p in all_vols if (not only_tails or num >= scan_from)
-        ]
-        if not vol_paths:
-            vol_paths = [events_path]
+                # checkpoint 指向的文件不存在（已被保留清理删掉）：取最后两个
+                vol_paths = all_files[-2:]
+        elif only_tails:
+            # 旧 checkpoint 无 event_vol：保守取最后两个文件
+            vol_paths = all_files[-2:]
 
         # 流式逐行扫描（不拼接大字符串）。每行包含完整提示词/响应，
         # 超大会话下若全部转成 Turn 会内存爆炸，因此只保留窗口轮。
@@ -470,6 +500,27 @@ class Orchestrator:
                 self._emit("log", {
                     "message": f"归档保留清理异常：{exc}", "level": "error",
                 })
+        # v1.5.0：按 log_retention_days（默认 30 天）清理过期会话目录与每日事件文件。
+        # 当前正在使用的会话目录永不删除（keep_dirs）。
+        try:
+            days = int(getattr(self.config, "log_retention_days", 30) or 0)
+            if days > 0:
+                removed = prune_old_logs(
+                    self.log_root,
+                    retention_days=days,
+                    keep_dirs={self.session_dir.name},
+                )
+                if removed["removed_dirs"] or removed["removed_files"]:
+                    self._emit("log", {
+                        "message": (
+                            f"日志保留清理（保留最近 {days} 天）："
+                            f"删除 {len(removed['removed_dirs'])} 个过期会话目录、"
+                            f"{len(removed['removed_files'])} 个过期每日事件文件。"
+                        ),
+                        "level": "info",
+                    })
+        except Exception as exc:
+            self._emit("log", {"message": f"日志保留清理异常：{exc}", "level": "error"})
         self._stop_event.clear()
         self._immediate_event.clear()
         self._pause_event.clear()

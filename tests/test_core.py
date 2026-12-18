@@ -253,27 +253,31 @@ def test_journal() -> None:
         )
         jr.log_call(rec)
 
-        # 完整提示词分档文件
-        pfile = sdir / "prompts" / "0001_A_prompt.txt"
-        check("提示词分档文件已生成", pfile.exists())
-        ptext = pfile.read_text(encoding="utf-8")
-        check("分档含系统提示词原文", "这是系统提示词" in ptext)
-        check("分档含本轮完整提问", "这是本轮完整提问内容" in ptext)
+        # v1.5.0：每日一个事件文件；不再生成 prompts/ 小文件
+        day_file = jr.current_event_file()
+        check("每日事件文件已生成", day_file.exists(), day_file.name)
+        check("事件文件名形如 events-YYYY-MM-DD.jsonl",
+              day_file.name.startswith("events-") and day_file.name.endswith(".jsonl"),
+              day_file.name)
+        check("不再生成 prompts 小文件（目录为空或不存在）",
+              not list((sdir / "prompts").glob("*_prompt.txt")) if (sdir / "prompts").exists() else True)
 
-        # 结构化事件
+        # 结构化事件（完整提示词内联在事件里）
         events = jr.events()
-        check("events.jsonl 有 1 条", len(events) == 1, str(len(events)))
+        check("每日事件文件有 1 条", len(events) == 1, str(len(events)))
         ev = events[0]
         check("事件含 prompt_messages", "prompt_messages" in ev)
         pm = ev["prompt_messages"]
         check("prompt_messages 完整保留两条", len(pm) == 2, str(len(pm)))
+        check("prompt_messages 含系统提示词原文",
+              pm[0]["content"] == "这是系统提示词")
         check("prompt_messages 含完整内容",
               pm[1]["content"] == "这是本轮完整提问内容")
         check("事件含 usage", ev.get("usage", {}).get("total_tokens") == 8)
         check("事件含响应正文", ev.get("response_text") == "模型回答内容")
 
         # 密钥脱敏
-        all_text = (sdir / "events.jsonl").read_text(encoding="utf-8")
+        all_text = day_file.read_text(encoding="utf-8")
         check("事件中不含明文密钥 A", "sk-aaaaaaaaaaaa" not in all_text)
         check("事件中不含明文密钥 B", "sk-bbbbbbbbbbbb" not in all_text)
         sess = (sdir / "session.json").read_text(encoding="utf-8")
@@ -290,11 +294,11 @@ def test_journal() -> None:
             response_text="ok",
         )
         jr.log_call(rec2)
-        all_text2 = (sdir / "events.jsonl").read_text(encoding="utf-8")
+        all_text2 = day_file.read_text(encoding="utf-8")
         check("提示词中的密钥也被抹除", "sk-bbbbbbbbbbbb" not in all_text2)
 
-        # 计数
-        check("提示词文件计数为 2", jr.prompt_file_count() == 2,
+        # 计数（v1.5.0：按 llm_call 事件条数计）
+        check("提示词留痕计数为 2", jr.prompt_file_count() == 2,
               str(jr.prompt_file_count()))
 
         # 对话稿
@@ -458,9 +462,23 @@ def test_orchestrator_loop() -> None:
               str(orch.stats.turns_completed))
         check("全量历史 4 轮", orch.ctx.total_turns == 4)
 
-        prompt_files = list((orch.session_dir / "prompts").glob("*_prompt.txt"))
-        check("提示词存档数量为 8（4轮×2方）", len(prompt_files) == 8,
-              str(len(prompt_files)))
+        # 日志完整提示词校验（v1.5.0：提示词内联于每日事件文件，不再有 prompts/ 目录）
+        events_json = orch.journal.events()
+        call_events = [e for e in events_json if e.get("type") == "llm_call"]
+        check("每次调用都有一条事件（4轮×2方=8）", len(call_events) == 8,
+              str(len(call_events)))
+        all_have_prompt = all(e.get("prompt_messages") for e in call_events)
+        check("每条事件都含完整提示词", all_have_prompt)
+        check("提示词均含 system 消息",
+              all(any(m["role"] == "system" for m in e["prompt_messages"])
+                  for e in call_events))
+        day_files = [p for p in orch.session_dir.iterdir()
+                     if p.is_file() and p.name.startswith("events-")]
+        check("每日事件文件仅 1 个（当日所有调用合一）", len(day_files) == 1,
+              str([p.name for p in day_files]))
+        check("不再产生 prompts 小文件",
+              not (orch.session_dir / "prompts").exists()
+              or not list((orch.session_dir / "prompts").glob("*_prompt.txt")))
 
         msg_events = [p for t, p in events if t == "message"]
         check("产生 8 条消息事件", len(msg_events) == 8, str(len(msg_events)))
@@ -472,16 +490,6 @@ def test_orchestrator_loop() -> None:
         check("统计含累计 tokens", snap["total_tokens"] > 0, str(snap["total_tokens"]))
         check("统计含运行时长", isinstance(snap["elapsed"], str))
 
-        # 日志完整提示词校验
-        events_json = orch.journal.events()
-        call_events = [e for e in events_json if e.get("type") == "llm_call"]
-        check("每次调用都有一条事件", len(call_events) == 8, str(len(call_events)))
-        all_have_prompt = all(e.get("prompt_messages") for e in call_events)
-        check("每条事件都含完整提示词", all_have_prompt)
-        check("提示词均含 system 消息",
-              all(any(m["role"] == "system" for m in e["prompt_messages"])
-                  for e in call_events))
-
         # 第二条（B 的第一次调用）提示词应含 A 的提问
         b_first = [e for e in call_events if e["speaker"] == "B"][0]
         b_text = "\n".join(m["content"] for m in b_first["prompt_messages"])
@@ -492,7 +500,7 @@ def test_orchestrator_loop() -> None:
               all(e["endpoint"].endswith("/v1/chat/completions")
                   for e in call_events))
         # 密钥不泄漏
-        raw = (orch.session_dir / "events.jsonl").read_text(encoding="utf-8")
+        raw = day_files[0].read_text(encoding="utf-8") if day_files else ""
         check("日志中无明文密钥", "sk-aaaaaaaaaaaa" not in raw)
 
         # ---- 对话稿结构：轮次标题必须在该轮内容之前 ----
@@ -1283,6 +1291,140 @@ def test_archive_name_no_stack_v2() -> None:
               str([a.name for a in arch]))
 
 
+def test_daily_log_file_and_retention() -> None:
+    """[22] v1.5.0：每日一个日志文件 + 只保留最近 30 天。
+
+    背景：2026-12-18 复盘发现单会话可产生 6870 个 prompts/*.txt 小文件 +
+    按 64MB 轮转的 events.NNNNN.jsonl，硬盘被小文件写满。
+    本版：事件流按天分文件（events-YYYY-MM-DD.jsonl）、提示词内联于事件、
+    启动时清理超过 log_retention_days（默认 30）天的会话与每日文件。
+    """
+    from journal import (
+        Journal,
+        prune_old_logs,
+        EVENT_DAY_RE,
+    )
+    from orchestrator import Orchestrator
+    from models import LlmCallRecord as _Rec
+
+    print("\n[22] v1.5.0：每日一个日志文件 + 30 天保留")
+
+    # 22.1 每日事件文件名 + 不再生成 prompts 小文件
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = SessionConfig(topic="日志机制测试")
+        sdir = create_session_dir(Path(tmp), "2026-12-18_10-00-00_000")
+        jr = Journal(sdir, cfg)
+        for i in range(4):
+            jr.log_call(_Rec(
+                seq=jr.next_seq(), turn=i + 1, speaker="A" if i % 2 == 0 else "B",
+                endpoint="https://x/v1/chat/completions", model="m",
+                params={}, prompt_messages=[{"role": "user", "content": f"q{i}"}],
+                response_text=f"a{i}",
+            ))
+        ev_files = [p for p in sdir.iterdir()
+                    if p.is_file() and EVENT_DAY_RE.match(p.name)]
+        check("4 次调用只产生 1 个每日事件文件", len(ev_files) == 1,
+              str([p.name for p in ev_files]))
+        check("事件文件名为 events-YYYY-MM-DD.jsonl",
+              bool(ev_files) and ev_files[0].name.startswith("events-"),
+              ev_files[0].name if ev_files else "")
+        check("无 prompts/*.txt 小文件",
+              not (sdir / "prompts").exists()
+              or not list((sdir / "prompts").glob("*_prompt.txt")))
+        # 每日文件里应有 4 条 llm_call
+        lines = ev_files[0].read_text(encoding="utf-8").splitlines()
+        n_call = sum(1 for ln in lines if '"llm_call"' in ln)
+        check("每日文件内有 4 条 llm_call", n_call == 4, str(n_call))
+
+    # 22.2 新会话的日志上限：默认 log_retention_days=30
+    cfg2 = SessionConfig()
+    check("默认日志保留 30 天", cfg2.log_retention_days == 30,
+          str(cfg2.log_retention_days))
+    d = cfg2.to_dict()
+    check("to_dict 含 log_retention_days", d.get("log_retention_days") == 30)
+    cfg3 = SessionConfig.from_dict({"log_retention_days": 7})
+    check("from_dict 读取 log_retention_days", cfg3.log_retention_days == 7,
+          str(cfg3.log_retention_days))
+
+    # 22.3 prune_old_logs：过期会话目录整删、未过期保留、过期每日文件单删
+    import datetime as dt
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        today = dt.date.today()
+        def _d(days_ago: int) -> str:
+            return (today - dt.timedelta(days=days_ago)).strftime("%Y-%m-%d")
+
+        old_dir = root / f"{_d(40)}_08-00-00_000"      # 40 天前 → 过期
+        old_dir.mkdir()
+        (old_dir / "transcript.md").write_text("x", encoding="utf-8")
+        mid_dir = root / f"{_d(10)}_09-00-00_000"      # 10 天前 → 保留
+        mid_dir.mkdir()
+        (mid_dir / "transcript.md").write_text("y", encoding="utf-8")
+        # 未过期会话里塞一个 40 天前的每日文件（应被单删）+ 当日的（保留）
+        (mid_dir / f"events-{_d(40)}.jsonl").write_text("old", encoding="utf-8")
+        (mid_dir / f"events-{_d(0)}.jsonl").write_text("new", encoding="utf-8")
+        keep_dir = root / f"{_d(50)}_07-00-00_000"     # 50 天前但列入 keep_dirs
+        keep_dir.mkdir()
+
+        result = prune_old_logs(root, retention_days=30, keep_dirs={keep_dir.name})
+        check("40 天前的会话目录被删除", not old_dir.exists(),
+              str(result["removed_dirs"]))
+        check("10 天前的会话目录保留", mid_dir.exists())
+        check("keep_dirs 中的目录永不删除", keep_dir.exists())
+        check("未过期会话里的 40 天前每日文件被删",
+              not (mid_dir / f"events-{_d(40)}.jsonl").exists())
+        check("未过期会话里的当日每日文件保留",
+              (mid_dir / f"events-{_d(0)}.jsonl").exists())
+        check("removed_files 记录被删每日文件", len(result["removed_files"]) == 1,
+              str(result["removed_files"]))
+
+    # 22.4 归档目录（.ARCHIVED.<日期>）同样按日期保留清理
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        arch_old = root / "2026-10-01_09-00-00_000.v2.ARCHIVED.20261015_000000"
+        arch_old.mkdir()
+        arch_new = root / "2026-12-18_09-00-00_000.ARCHIVED.20261218_000000"
+        arch_new.mkdir()
+        prune_old_logs(root, retention_days=30)
+        check("过期归档目录被删", not arch_old.exists())
+        check("未过期归档目录保留", arch_new.exists())
+
+    # 22.5 端到端：启动清理（Orchestrator.start）清掉 40 天前旧会话
+    with MockServer() as srv, tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        import datetime as dt2
+        old_name2 = (
+            (dt2.date.today() - dt2.timedelta(days=45)).strftime("%Y-%m-%d")
+            + "_06-00-00_000"
+        )
+        old_dir2 = root / old_name2
+        old_dir2.mkdir()
+        (old_dir2 / "events.jsonl").write_text("x", encoding="utf-8")
+        cfg_e = _make_config(srv)
+        orch = Orchestrator(cfg_e, log_root=root)
+        orch.start()
+        orch.stop(immediate=True)
+        orch.join(timeout=10)
+        check("启动时自动清理 45 天前旧会话", not old_dir2.exists())
+
+    # 22.6 旧格式完全兼容：旧 events.jsonl 会话仍可 resume
+    with MockServer() as srv, tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        cfg_old = _make_config(srv)
+        old = Orchestrator(cfg_old, log_root=root)
+        old.run_synchronously(max_turns=2)
+        old_dir = old.session_dir
+        # 把新格式每日文件改名回旧 events.jsonl，模拟旧版本会话
+        for p in list(old_dir.iterdir()):
+            if p.is_file() and p.name.startswith("events-"):
+                p.rename(old_dir / "events.jsonl")
+        r = Orchestrator(_make_config(srv), resume_from=old_dir, log_root=root)
+        check("旧格式 events.jsonl 会话可恢复轮次=2",
+              r._resume_last_turn == 2, str(r._resume_last_turn))
+        check("旧格式会话可恢复上下文=2", r.ctx.total_turns == 2,
+              str(r.ctx.total_turns))
+
+
 # --------------------------------------------------------------------------
 
 def main() -> int:
@@ -1312,6 +1454,7 @@ def main() -> int:
     test_checkpoint_fast_resume()
     test_archive_retention_and_no_new_volume()
     test_archive_name_no_stack_v2()
+    test_daily_log_file_and_retention()
 
     print("\n" + "=" * 68)
     print(f"  通过 {PASS} 项，失败 {FAIL} 项")

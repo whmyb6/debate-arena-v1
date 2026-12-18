@@ -155,29 +155,27 @@ python server.py --self-test        # 自检：配置 + 上游健康 + 模型清
 
 ```
 logs/<会话id>/
-├── events.jsonl          全量结构化事件流（逐行 JSON；超限自动分卷）
-├── events.00002.jsonl    事件流第 2 卷（events.jsonl 超过 64MB 后自动轮转）
-├── transcript.md         人类可读对话稿
-├── prompts/              每次调用的完整提示词，单独存档
-│   ├── 0001_A_prompt.txt
-│   └── 0002_B_prompt.txt
-└── session.json          本次会话配置快照（密钥脱敏）
+├── events-YYYY-MM-DD.jsonl  当日结构化事件流（逐行 JSON，每日一个文件）
+├── transcript.md            人类可读对话稿
+├── session.json             本次会话配置快照（密钥脱敏）
+└── _checkpoint.json         断点续跑进度快照
 ```
 
-> **事件流自动分卷**：为避免无限长会话把单个 `events.jsonl` 撑成上百 MB 巨文件，
-> 事件流按体积自动轮转（默认单卷上限 64MB，构造 `Journal` 时可用 `max_volume_mb=` 调整）。
-> 首卷仍为 `events.jsonl`，后续卷为 `events.NNNNN.jsonl`（N=2,3,…），每卷首行带
-> `volume_roll` 标记事件。读取与导出始终按卷号升序合并，**对审计/续跑完全透明**；
-> `Journal.events()`、`export_events()`、断点续跑（`Orchestrator._load_resume_state`）、
-> 守护停滞检测（`start_resume.py`）均自动兼容分卷。
+> **每日一个日志文件（v1.5.0）**：当天所有调用的 `llm_call` 事件都追加到
+> 同一个 `events-YYYY-MM-DD.jsonl`。不再按 64MB 轮转 `events.NNNNN.jsonl` 分卷，
+> 也不再为每次调用单独生成 `prompts/*.txt` 小文件（旧版曾单会话产生数千个小文件，
+> 把小文件目录写满）。**同时只保留最近 30 天的日志**：启动时
+> `prune_old_logs()` 会清理超过 `log_retention_days`（默认 30 天）的过期会话目录、
+> 归档目录与每日事件文件；当前正在使用的会话永不删除（`keep_dirs` 保护）。
+> 旧的 `events.jsonl` / `events.NNNNN.jsonl` 布局仍可被读取与续跑（完全兼容）。
 
 ### 5.1 完整提示词
 
 **每一次发送给任何一个大模型的完整提示词，都会原样落盘。**
 这是项目的核心可追溯性承诺。
 
-- `prompts/NNNN_X_prompt.txt`：人类可读，含该次调用的全部消息（逐条 role + content）
-- `events.jsonl` 中每条 `llm_call` 事件内也有结构化的 `prompt_messages`
+- 完整提示词内联在每条 `llm_call` 事件的 **`prompt_messages`** 字段
+  （逐条 role + content），随每日事件文件一并留存。
 
 一次 `llm_call` 事件包含：
 
@@ -188,7 +186,6 @@ logs/<会话id>/
 | `endpoint` / `model` | 实际调用的 URL 与模型名 |
 | `params` | temperature / max_tokens / timeout |
 | **`prompt_messages`** | **完整提示词（逐条 role + content）** |
-| `prompt_file` | 对应的提示词档案文件名 |
 | `response_text` | 模型返回正文 |
 | `latency_ms` / `usage` | 耗时 / token 用量 |
 | `status` / `error` | ok 或 error 及错误详情 |
@@ -255,7 +252,7 @@ logs/<会话id>/
 ├── orchestrator.py        编排状态机（无限循环 / 停止 / 暂停 / 断点续跑）
 ├── llm_client.py          OpenAI 兼容客户端（超时 / 重试 / 截断自愈 / 连接测试）
 ├── context.py             滑动窗口 + 摘要 / 回锚 / 离题检测
-├── journal.py             日志与完整提示词留痕（事件流自动分卷）
+├── journal.py             日志与完整提示词留痕（每日事件文件 + 30 天保留）
 ├── stats.py               运行时统计（token / 时长）
 ├── models.py              数据模型与脱敏
 ├── config.py              配置读写与 DPAPI 密钥保护
@@ -268,7 +265,7 @@ logs/<会话id>/
 │   ├── test_gui.py        GUI 冒烟测试
 │   ├── check_render.py    渲染检查（含 config.json 防污染校验）
 │   └── verify_live.py     真实通道验证
-├── logs/                  运行日志（自动生成；事件流超 64MB 自动分卷）
+├── logs/                  运行日志（自动生成；每日一个事件文件，保留最近 30 天）
 ├── config.json            配置（密钥脱敏；热更新/连接测试成功后自动保存）
 ├── secrets.dat            密钥（DPAPI 加密）
 ├── state.json             状态保持文件（退出时写入，重启自动恢复）
@@ -353,15 +350,16 @@ logs/<会话id>/
 
 **Q：模型一直失败怎么办**
 对话不会自动暂停，失败轮会持续重试并计为该轮失败。若端点确实不可用
-（网络/Key/端点宕机），建议手动暂停排查；日志 `events.jsonl`
-中有每条错误的详情。
+（网络/Key/端点宕机），建议手动暂停排查；日志
+`events-YYYY-MM-DD.jsonl` 中有每条错误的详情。
 
 **Q：想立即中止正在进行的漫长回答**
 把「停止模式」改为「立即停止」。
 
 **Q：日志占空间**
-`prompts/` 每轮生成 2 个文件。不需要时可在「运行设置」关闭「保存原始响应全文」，
-或定期清理 `logs/`（不影响功能）。
+v1.5.0 起每日只生成一个事件文件 `events-YYYY-MM-DD.jsonl`，且启动时自动清理
+超过 30 天的旧日志（`log_retention_days`，可在 `config.json` 调整）。
+若仍需进一步节省空间，可在「运行设置」关闭「保存原始响应全文」。
 
 ---
 

@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -256,24 +257,30 @@ def main() -> int:
         check("停止后停止按钮禁用", not win.btn_stop.isEnabled())
 
         # 日志确实落盘，且含完整提示词。
-        # 核心不变式：每一次模型调用都必须对应一份完整提示词档案。
-        # （优雅停止时最后一轮只有 A 调用，因此份数不必是轮数的两倍）
-        prompt_files = list((orch.session_dir / "prompts").glob("*_prompt.txt"))
+        # v1.5.0：完整提示词内联于每日事件文件（events-YYYY-MM-DD.jsonl），
+        # 不再为每次调用生成 prompts/*.txt 小文件。
         call_events = [e for e in orch.journal.events()
                        if e.get("type") == "llm_call"]
         snap = orch.stats.snapshot()
-        expected_calls = snap["a_calls"] + snap["b_calls"] if "a_calls" in snap else None
-        check("每次调用都有对应的提示词档案",
-              len(prompt_files) == len(call_events),
-              f"档案 {len(prompt_files)}，调用事件 {len(call_events)}")
         check("调用次数等于双方调用之和",
               len(call_events) == orch.stats.a.calls + orch.stats.b.calls,
               f"事件 {len(call_events)}，"
               f"A {orch.stats.a.calls} + B {orch.stats.b.calls}")
-        sample = prompt_files[0].read_text(encoding="utf-8")
-        check("提示词文件含 system 段", "role=system" in sample)
-        check("提示词文件含 user 段", "role=user" in sample)
-        raw = (orch.session_dir / "events.jsonl").read_text(encoding="utf-8")
+        check("每次调用都有完整提示词留痕",
+              len(call_events) > 0
+              and all(e.get("prompt_messages") for e in call_events))
+        day_files = [p for p in orch.session_dir.iterdir()
+                     if p.is_file() and p.name.startswith("events-")]
+        check("当日事件文件仅 1 个", len(day_files) == 1,
+              str([p.name for p in day_files]))
+        check("不再生成 prompts 小文件",
+              not (orch.session_dir / "prompts").exists()
+              or not list((orch.session_dir / "prompts").glob("*_prompt.txt")))
+        sample = json.dumps(call_events[0].get("prompt_messages"), ensure_ascii=False) \
+            if call_events else ""
+        check("提示词含 system 段", "system" in sample)
+        check("提示词含 user 段", "user" in sample)
+        raw = day_files[0].read_text(encoding="utf-8") if day_files else ""
         check("事件流无明文密钥", "sk-aaaaaaaaaaaa" not in raw)
 
         # 每个调用事件都带完整提示词

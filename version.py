@@ -5,10 +5,22 @@
 """
 
 #: 当前版本号（major.minor.patch）
-__version__ = "1.4.2"
+__version__ = "1.5.0"
 
 #: 变更历史（新版本在前）
 HISTORY: list[tuple[str, str]] = [
+    (
+        "1.5.0",
+        "日志机制重构：每日一个日志文件 + 只保留最近 30 天：\n"
+        "  - 事件流改为按天一个文件 events-YYYY-MM-DD.jsonl（每日所有调用合一），\n"
+        "    不再按 64MB 轮转 events.NNNNN.jsonl 分卷；\n"
+        "  - 取消每次调用单独生成 prompts/*.txt 小文件（单会话曾产生数千个，\n"
+        "    把小文件目录写满）；完整提示词仍完整保留在事件的 prompt_messages 字段；\n"
+        "  - 新增 log_retention_days（默认 30 天）：启动时 prune_old_logs() 清理\n"
+        "    超过 30 天的过期会话目录、归档目录与过期每日事件文件，当前会话永不删；\n"
+        "  - 兼容旧日志布局：events.jsonl / events.NNNNN.jsonl 旧会话仍可读取与续跑；\n"
+        "  - 新增 18 项回归断言（每日文件/30天清理/keep_dirs/旧格式兼容）。",
+    ),
     (
         "1.4.2",
         "修复归档命名叠加 .v2（2026-12-18 .v2.v2… 事故事后根治）：\n"
